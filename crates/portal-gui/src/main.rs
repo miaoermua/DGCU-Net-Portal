@@ -1,16 +1,17 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 use portal_cli::{
+    Credential,
     controller::Snapshot,
     diagnose::Diagnostic,
     ipc::{self, Request},
     logging::LogEntry,
     settings::{self, CredentialStore, RunMode, Settings, UiPreferences},
-    validate_url, Credential,
+    validate_url,
 };
 use tauri::{
+    AppHandle, Emitter, Manager, State,
     menu::{Menu, MenuBuilder, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Emitter, Manager, State,
 };
 use zeroize::Zeroizing;
 
@@ -332,12 +333,11 @@ async fn save_settings(
     }
     value.save()?;
     // 运行方式变了就重建托盘菜单，免得切到轻量模式后仍留着重复的"进入轻量模式"。
-    if value.run_mode != previous_run_mode {
-        if let Some(tray) = app.tray_by_id(TRAY_ID) {
-            if let Ok(menu) = build_tray_menu(&app, value.run_mode) {
-                let _ = tray.set_menu(Some(menu));
-            }
-        }
+    if value.run_mode != previous_run_mode
+        && let Some(tray) = app.tray_by_id(TRAY_ID)
+        && let Ok(menu) = build_tray_menu(&app, value.run_mode)
+    {
+        let _ = tray.set_menu(Some(menu));
     }
     daemon_request(Request::Reload).await?;
     Ok(value)

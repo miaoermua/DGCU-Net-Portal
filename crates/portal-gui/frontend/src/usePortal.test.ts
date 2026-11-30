@@ -90,6 +90,17 @@ describe('Vue migration preserves privacy and IPC behavior', () => {
     expect(state.rate.value?.download_bps).toBe(2048)
     state.dispose()
   })
+  it('does not offer an empty disconnect picker when authentication has no backend sessions', async () => {
+    const mock=desktop(),state=createPortalState(mock.bridge);await state.initialize()
+    state.snapshot.value={...emptySnapshot(),status:'accepted',authenticated:true,selected_id:null,sessions:[]}
+    expect(state.needsSelection.value).toBe(true)
+    expect(state.primaryActionUnavailable.value).toBe(true)
+    expect(state.primaryLabel.value).toBe('暂无可下线会话')
+    await state.primaryAction()
+    expect(state.sessionPickerOpen.value).toBe(false)
+    expect(mock.invoke).not.toHaveBeenCalledWith('disconnect',expect.anything())
+    state.dispose()
+  })
   it('stops asking for a session choice once the user has gone offline', async () => {
     const state=createPortalState();await state.initialize()
     // 系统凭证模式下确认下线只清 `selected`，后台客户端还在，authenticated 仍为 true；

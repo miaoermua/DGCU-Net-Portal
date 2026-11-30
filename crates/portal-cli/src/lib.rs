@@ -13,7 +13,7 @@ pub mod traffic;
 pub use cmcc::{CmccContext, PortalLoginOutcome};
 
 use reqwest::{Client, Response};
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{net::IpAddr, sync::Arc, time::Duration};
 use url::Url;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -42,9 +42,13 @@ pub enum AppError {
     Network(NetworkFault),
     #[error("网卡配置错误：{0}")]
     NetworkInterface(String),
-    #[error("认证页探测请求超时。后台地址可达不代表外部探测站点可达；可粘贴浏览器弹出的完整 Portal URL 后再试")]
+    #[error(
+        "认证页探测请求超时。后台地址可达不代表外部探测站点可达；可粘贴浏览器弹出的完整 Portal URL 后再试"
+    )]
     DiscoveryTimeout,
-    #[error("探测未发现校园网认证页：可能已经联网或探测域名被放行。可使用“登录后台或重新绑定会话”管理会话，或粘贴当前 Portal URL")]
+    #[error(
+        "探测未发现校园网认证页：可能已经联网或探测域名被放行。可使用“登录后台或重新绑定会话”管理会话，或粘贴当前 Portal URL"
+    )]
     DiscoveryNotFound,
     #[error(
         "发现了认证跳转，但地址不属于配置的认证服务器；请检查服务器地址，不会向该地址发送账号密码"
@@ -220,10 +224,10 @@ fn bandwidth_tier(plan: &str) -> Option<String> {
         }
         if matches!(character, 'M' | 'm' | '兆') {
             // 超出 u64 的数字串会解析失败，直接当作认不出。
-            if let Ok(mbps) = digits.parse::<u64>() {
-                if mbps > 0 {
-                    return Some(format!("{mbps}Mbps"));
-                }
+            if let Ok(mbps) = digits.parse::<u64>()
+                && mbps > 0
+            {
+                return Some(format!("{mbps}Mbps"));
             }
         }
         digits.clear();

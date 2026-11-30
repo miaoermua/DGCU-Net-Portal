@@ -59,8 +59,8 @@ export function createPortalState(bridge?: DesktopBridge) {
   // 已认证、但还没确定要管理哪条会话。后端遇到"多条新增会话"时会放弃自动绑定
   // （挑错会让流量显示成别人的，还会把别人的掉线误判成本机掉线去重连），
   // 这时 selected_id 为空、流量没有数据，列表必须有入口，否则用户无路可走。
-  // 会计系统还没来得及上报会话（sessions 为空）也算在内：此时该显示"等待更新"
-  // 而不是让会话区整个消失，否则用户只能盯着一条让他去列表选的提示。
+  // 后台暂时没有返回会话记录（sessions 为空）也算在内：会话区仍要显示刷新入口，
+  // 但必须明确这是“没有可管理记录”，不能误导用户去选择一条不存在的会话。
   //
   // 唯独 `offline` 例外：系统凭证模式下确认下线只清 `selected`，后台客户端还在，
   // `authenticated` 仍为 true；用户刚主动下线，不能反过来提示"认证已成功，请选择会话"。
@@ -68,7 +68,10 @@ export function createPortalState(bridge?: DesktopBridge) {
   const isOnline = computed(() => ['accepted', 'session_online'].includes(snapshot.value.status))
   const serviceRunning = computed(() => !!phase.value || snapshot.value.authenticated || ['authenticating', 'accepted', 'session_online', 'backend'].includes(snapshot.value.status))
   const disconnectIntent = computed(() => isOnline.value || !!selected.value || (snapshot.value.status === 'unknown' && snapshot.value.authenticated))
-  const primaryLabel = computed(() => busy.value ? '处理中…' : disconnectIntent.value ? '下线' : '上线')
+  // 认证已成功但后台没有任何会话时，无法确定下线目标；不要把主按钮显示成
+  // 「下线」后再打开一个空选择器。用户仍可用会话区的刷新按钮重试。
+  const primaryActionUnavailable = computed(() => snapshot.value.status === 'accepted' && !selected.value && snapshot.value.sessions.length === 0)
+  const primaryLabel = computed(() => busy.value ? '处理中…' : primaryActionUnavailable.value ? '暂无可下线会话' : disconnectIntent.value ? '下线' : '上线')
   const title = computed(() => ({ idle: '尚未连接', authenticating: '正在认证', accepted: '认证成功', backend: '已登录后台', session_online: '所选会话在线', offline: '已下线', error: '连接失败', unknown: '下线待确认' })[snapshot.value.status] ?? snapshot.value.status)
   const confirmation = ref<{ title: string; text: string; label: string } | null>(null)
   let confirmResolve: ((ok: boolean) => void) | undefined
@@ -106,7 +109,7 @@ export function createPortalState(bridge?: DesktopBridge) {
     } catch (error) { notify(error) } finally { preferencesBusy.value = false }
   }
   async function primaryAction() {
-    if (busy.value || !ready.value) return
+    if (busy.value || !ready.value || primaryActionUnavailable.value) return
     if (!disconnectIntent.value) { await connect(); return }
     if (!selected.value) { sessionPickerOpen.value = true; return }
     await disconnect()
@@ -329,6 +332,6 @@ export function createPortalState(bridge?: DesktopBridge) {
   // 进入关于页（page 2）时自动检查一次更新。
   const stopUpdateWatch = watch(page, value => { if (value === 2) void checkUpdate() })
   function dispose() { disposed = true; stopLogWatch(); stopUpdateWatch(); if (logTimer) clearInterval(logTimer); if (snapshotTimer) clearInterval(snapshotTimer); logEpoch++; logEntries.value = []; unlisteners.splice(0).forEach(stop => stop()); clearFields(); answer(false) }
-  return { demo, busy, ready, page, draft, saved, snapshot, username, password, portalUrl, networkInterfaces, selected, rate, needsSelection, isOnline, serviceRunning, title, phase, notice, confirmation, answer, connect, refresh, diagnose, diagnostic, diagnosing, select, disconnect, forget, save, openSite, close, simulateUpdate, initialize, dispose, preferencesBusy, logEntries, logsOpen, sessionPickerOpen, primaryLabel, primaryAction, selectForDisconnect, openLogs, readLogs, clearLogs, updatePreferences, version, openRepository, openUrl, updatePhase, updateInfo, updateError, checkUpdate, openUpdate, refreshInterfaces, hasUnsavedConnectionSettings }
+  return { demo, busy, ready, page, draft, saved, snapshot, username, password, portalUrl, networkInterfaces, selected, rate, needsSelection, isOnline, serviceRunning, title, phase, notice, confirmation, answer, connect, refresh, diagnose, diagnostic, diagnosing, select, disconnect, forget, save, openSite, close, simulateUpdate, initialize, dispose, preferencesBusy, logEntries, logsOpen, sessionPickerOpen, primaryLabel, primaryActionUnavailable, primaryAction, selectForDisconnect, openLogs, readLogs, clearLogs, updatePreferences, version, openRepository, openUrl, updatePhase, updateInfo, updateError, checkUpdate, openUpdate, refreshInterfaces, hasUnsavedConnectionSettings }
 }
 export function usePortal() { const state = createPortalState(window.__TAURI__); onMounted(state.initialize); onUnmounted(state.dispose); return state }
