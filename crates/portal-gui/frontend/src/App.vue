@@ -7,7 +7,7 @@ import { usePortal, formatBytes, formatRate, formatDuration, logScrollTarget, ma
 import { licenseGroups, licenseNotice } from './licenses'
 import appIcon from '../../icons/icon.png'
 
-const { demo, busy, ready, page, draft, saved, snapshot, username, password, portalUrl, networkInterfaces, selected, rate, needsSelection, isOnline, title, phase, notice, confirmation, answer, connect, refresh, diagnose, diagnostic, diagnosing, select, forget, save, openSite, simulateUpdate, preferencesBusy, logEntries, logsOpen, sessionPickerOpen, primaryLabel, primaryAction, selectForDisconnect, openLogs, clearLogs, updatePreferences, version, openRepository, openUrl, updatePhase, updateInfo, updateError, checkUpdate, openUpdate, refreshInterfaces, close, hasUnsavedConnectionSettings, serviceRunning } = usePortal()
+const { demo, busy, ready, page, draft, saved, snapshot, username, password, portalUrl, networkInterfaces, selected, rate, needsSelection, isOnline, title, phase, notice, confirmation, answer, connect, refresh, diagnose, diagnostic, diagnosing, select, forget, save, openSite, simulateUpdate, preferencesBusy, logEntries, logsOpen, sessionPickerOpen, primaryLabel, primaryActionUnavailable, primaryAction, selectForDisconnect, openLogs, clearLogs, updatePreferences, version, openRepository, openUrl, updatePhase, updateInfo, updateError, checkUpdate, openUpdate, refreshInterfaces, close, hasUnsavedConnectionSettings, serviceRunning } = usePortal()
 watch(() => saved.value.theme_mode, value => setThemeMode(value), { immediate: true })
 const styleNonce = document.querySelector<HTMLStyleElement>('#motion-csp')?.nonce || undefined
 const locked = computed(() => busy.value || !ready.value)
@@ -108,11 +108,26 @@ const accountExpiryNote = computed(() => {
 watch([isOnline, () => !!account.value?.unpurchased], ([online, unpurchased]) => {
   if (online && unpurchased) notice.value = '当前未购买套餐，使用环境仅限公共区域。'
 })
-// 在线会话即在线设备：每条会话对应一台设备，未登录后台时无从判断，不显示 0。
-const deviceCount = computed(() => snapshot.value.authenticated ? String(snapshot.value.sessions.length) : '—')
+// 这里统计的是后台返回的会话记录，不等价于 Portal 认证是否成功；空列表只说明
+// 当前没有可管理的记录，不能据此断言设备实际上已离线。
+// 在线会话即在线设备：每条会话对应一台设备。后台暂未同步出会话记录（等待同步、
+// 查询失败）时无从判断真实数量，显示 — 而不是 0，更不能据此断言设备已离线。
+const deviceCount = computed(() => snapshot.value.sessions.length ? String(snapshot.value.sessions.length) : '—')
 const deviceNote = computed(() => {
   if (!snapshot.value.authenticated) return '登录后台后读取'
-  return snapshot.value.sessions.length ? '同一账号的在线设备' : '当前没有在线设备'
+  return snapshot.value.sessions.length ? '同一账号的在线设备' : '正在等待后台同步'
+})
+const emptySessionTitle = computed(() => snapshot.value.authenticated ? '正在等待后台同步' : '暂无在线会话')
+const waitingText = computed(() => snapshot.value.status === 'backend'
+  ? '已登录后台，正在等待后台同步；稍后会自动重试，也可以手动刷新。'
+  : '认证成功，正在等待后台同步；稍后会自动重试，也可以手动刷新。')
+const emptySessionDescription = computed(() => snapshot.value.authenticated
+  ? waitingText.value
+  : '上线或登录后台后，即可查看和管理连接。')
+const emptySessionNotice = computed(() => {
+  if (snapshot.value.sessions.length > 1) return '检测到多条在线会话，请选择本机对应的那一条；选择前不显示流量数据。'
+  if (snapshot.value.sessions.length) return '认证已成功，请选择要管理的会话。'
+  return snapshot.value.status === 'backend' ? '已登录后台，正在等待后台同步。' : '认证成功，正在等待后台同步。'
 })
 // 检测成功时卡片里只放外网延迟，其他结论交给 snackbar 提示。
 const diagnoseStatus = computed(() => {
@@ -205,7 +220,7 @@ function updateAction() { return updatePhase.value === 'error' ? checkUpdate(tru
       <section v-if="page === 0" class="overview" aria-label="网络概览">
         <MiuixCard class="connection-card">
           <div class="connection-main"><div class="status-icon" :class="{ online: isOnline, authenticating: !!phase }" aria-hidden="true"><MiuixProgressIndicator v-if="phase" type="infinite" :size="25" color="currentColor" /><MiuixIcon v-else :icon="Link" weight="demibold" :size="25" /></div><div class="connection-copy"><div class="status-line"><h2>{{ phase || title }}</h2><span v-if="saved.credential_store === 'memory'" class="privacy-tag">仅一次会话</span></div><p class="status-message" role="status">{{ phase ? '请稍候，等待认证系统返回结果' : snapshot.message }}</p><p v-if="staleNotice" class="status-stale">{{ staleNotice }}</p></div></div>
-          <div class="connection-actions"><MiuixButton type="primary" :disabled="locked" @click="primaryAction">{{ primaryLabel }}</MiuixButton><MiuixIconButton class="shutdown-icon" :disabled="locked" aria-label="退出并停止后台服务" title="退出并停止后台服务" @click="close"><MiuixIcon :icon="Close" :size="18" /></MiuixIconButton><MiuixButton class="auth-site-icon" :disabled="locked" aria-label="打开认证后台" title="打开认证后台" @click="openSite"><MiuixIcon :icon="Forward" :size="18" /></MiuixButton></div>
+          <div class="connection-actions"><MiuixButton type="primary" :disabled="locked || primaryActionUnavailable" @click="primaryAction">{{ primaryLabel }}</MiuixButton><MiuixIconButton class="shutdown-icon" :disabled="locked" aria-label="退出并停止后台服务" title="退出并停止后台服务" @click="close"><MiuixIcon :icon="Close" :size="18" /></MiuixIconButton><MiuixButton class="auth-site-icon" :disabled="locked" aria-label="打开认证后台" title="打开认证后台" @click="openSite"><MiuixIcon :icon="Forward" :size="18" /></MiuixButton></div>
         </MiuixCard>
         <div class="traffic-grid" aria-label="后台计费流量">
           <MiuixCard class="metric"><span class="metric-label">↓ 累计下载</span><strong>{{ !saved.traffic_enabled ? '已关闭' : selected ? formatBytes(selected.acctoutputoctets) : '未选择会话' }}</strong><span class="metric-note">{{ !saved.traffic_enabled ? '设置中开启后台流量统计' : selected ? '所选后台会话' : '认证后需选择一个会话' }}</span></MiuixCard>
@@ -216,16 +231,16 @@ function updateAction() { return updatePhase.value === 'error' ? checkUpdate(tru
         <div class="account-grid" aria-label="账号、设备与网络检测">
           <MiuixCard class="metric"><span class="metric-label">套餐</span><strong :class="{ waiting: !account?.bandwidth && !account?.unpurchased }">{{ accountPlan }}</strong><span class="metric-note">{{ accountPlanNote }}</span></MiuixCard>
           <MiuixCard class="metric"><span class="metric-label">过期时间</span><strong :class="{ waiting: !account?.expires_on && !account?.unpurchased }">{{ account?.expires_on || '—' }}</strong><span class="metric-note">{{ accountExpiryNote }}</span></MiuixCard>
-          <MiuixCard class="metric"><span class="metric-label">设备数量</span><strong :class="{ waiting: !snapshot.authenticated }">{{ deviceCount }}</strong><span class="metric-note">{{ deviceNote }}</span></MiuixCard>
+          <MiuixCard class="metric"><span class="metric-label">设备数量</span><strong :class="{ waiting: !snapshot.sessions.length }">{{ deviceCount }}</strong><span class="metric-note">{{ deviceNote }}</span></MiuixCard>
           <MiuixCard class="metric clickable" role="button" tabindex="0" :aria-busy="diagnosing" :aria-label="`外网延迟：${diagnosing ? '正在检测' : diagnoseStatus.value}，点击检测一次连通性`" @click="diagnose" @keydown.enter.prevent="diagnose" @keydown.space.prevent="diagnose"><span class="metric-label">外网延迟</span><strong :class="{ waiting: diagnoseStatus.waiting }">{{ diagnosing ? '检测中' : diagnoseStatus.value }}</strong><span class="metric-note">{{ diagnosing ? '正在检测认证服务器与外网' : diagnoseStatus.note }}</span></MiuixCard>
         </div>
         <!-- 清除本地会话挪到刷新旁边，只留图标：鼠标驻留由 title 给出说明，点击即清除（无二次确认）。 -->
         <div v-if="saved.show_sessions || needsSelection" class="section-heading"><h3>管理会话 <span class="count">{{ snapshot.sessions.length }}</span></h3><div class="row-actions"><MiuixIconButton class="backend-login-icon" :disabled="locked" aria-label="登录后台或重新绑定会话" title="登录后台或重新绑定会话" @click="connect(true)"><MiuixIcon :icon="SearchDevice" :size="18" /></MiuixIconButton><MiuixIconButton class="clear-session-icon" :disabled="locked" aria-label="清除本地会话" title="清除本地会话" @click="forget"><MiuixIcon :icon="Clear" :size="18" /></MiuixIconButton><MiuixIconButton class="refresh-icon" :disabled="locked || !snapshot.authenticated" aria-label="刷新会话" title="刷新会话" @click="refresh"><MiuixIcon :icon="Refresh" :size="18" /></MiuixIconButton></div></div>
-        <!-- 认证成功但没绑上会话时（多条新增、或会计系统还没上报），必须把"要你选"
-             这件事说清楚：否则用户看到"已认证"配上空白流量，无从下手。 -->
-        <p v-if="needsSelection" class="inline-note">{{ snapshot.sessions.length > 1 ? '检测到多条在线会话，请选择本机对应的那一条；选择前不显示流量数据。' : snapshot.sessions.length ? '认证已成功，请选择要管理的会话。' : '认证已成功，正在等待后台上报会话。' }}</p>
+        <!-- 认证成功但没有绑定会话时，区分「有多条需要用户选择」与「后台没有返回记录」；
+             空列表不是要求用户选择不存在的会话，也不能据此断言设备已经离线。 -->
+        <p v-if="needsSelection" class="inline-note">{{ emptySessionNotice }}</p>
         <MiuixCard v-if="saved.show_sessions || needsSelection" class="session-list">
-          <div v-if="!snapshot.sessions.length" class="empty-state"><strong>{{ snapshot.authenticated ? '正在等待后台会话' : '暂无在线会话' }}</strong><span>{{ snapshot.authenticated ? '认证已成功，但会计系统还没上报会话；稍后会自动重试，也可以手动刷新。' : '上线或登录后台后，即可查看和管理连接。' }}</span><MiuixButton v-if="!snapshot.authenticated" :disabled="locked" @click="page = 1">填写登录信息</MiuixButton><MiuixButton v-else :disabled="locked" @click="refresh">刷新会话</MiuixButton></div>
+          <div v-if="!snapshot.sessions.length" class="empty-state"><strong>{{ emptySessionTitle }}</strong><span>{{ emptySessionDescription }}</span><MiuixButton v-if="!snapshot.authenticated" :disabled="locked" @click="page = 1">填写登录信息</MiuixButton><MiuixButton v-else :disabled="locked" @click="refresh">刷新会话</MiuixButton></div>
           <!-- 会话卡片：一行两张，只有一张时占满整行（见 compact.css 的 :only-child 规则）。
                选中态由 miuix 主题色填充表达，取代了原来的 radio 圆点和“已选择”角标；
                若觉得圆点更直观，可换回 label.session-row + input[type=radio]（旧结构见 0.4.11）。 -->

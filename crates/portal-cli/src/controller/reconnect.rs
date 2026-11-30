@@ -6,11 +6,11 @@
 use super::session::{CollectResult, CollectTicket};
 use super::{Controller, SessionLoss};
 use crate::{
+    AccountInfo, AppError, Credential, OnlineSession, PortalClient,
     cmcc::Phase,
     network,
     settings::ReconnectMode,
     traffic::{AccountingRates, Rate},
-    AccountInfo, AppError, Credential, OnlineSession, PortalClient,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -202,7 +202,10 @@ impl Controller {
                 }
                 // 原实现到这里直接 return：missing 永远不会增加，掉线重拨的
                 // 阈值也就永远达不到，于是网络恢复不了、重拨也永不触发。
-                if Self::recoverable_poll_error(&error) {
+                // 但「等待后台同步」没有绑定会话：那种状态下的查询失败只靠
+                // 既有轮询重试会话查询恢复，不能升级成断线重连去重新认证
+                // （与 redial_tick 的 `selected.is_none()` 门槛同一语义）。
+                if Self::recoverable_poll_error(&error) && self.selected.is_some() {
                     self.retry_after_failure(progress).await;
                 }
                 return;

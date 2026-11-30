@@ -205,7 +205,7 @@ pub fn resolve(selected: &str) -> Result<Option<NetworkContext>, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{enumerate, list, normalize_mac, select, usable_mac, RawInterface};
+    use super::{RawInterface, enumerate, list, normalize_mac, select, usable_mac};
     use std::cell::Cell;
 
     const GOOD_MAC: &str = "AA:BB:CC:DD:EE:FF";

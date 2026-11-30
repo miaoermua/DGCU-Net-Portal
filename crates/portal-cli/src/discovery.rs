@@ -1,5 +1,5 @@
 //! Bounded HTTP/HTML Portal discovery; never evaluates a page script or reads NICs.
-use crate::{logging::Event, validate_url, AppError, CmccContext, PortalClient};
+use crate::{AppError, CmccContext, PortalClient, logging::Event, validate_url};
 use dom_query::Document;
 use std::{collections::HashSet, time::Duration};
 use tokio::time::timeout;
@@ -23,14 +23,11 @@ fn html_redirect(base: &Url, html: &str) -> Option<Url> {
         if meta
             .attr("http-equiv")
             .is_some_and(|v| v.eq_ignore_ascii_case("refresh"))
+            && let Some(content) = meta.attr("content")
+            && let Some(target) = refresh_target(&content)
+            && let Ok(url) = base.join(target)
         {
-            if let Some(content) = meta.attr("content") {
-                if let Some(target) = refresh_target(&content) {
-                    if let Ok(url) = base.join(target) {
-                        return Some(url);
-                    }
-                }
-            }
+            return Some(url);
         }
     }
     // Only literal assignment or literal replace/assign calls are supported.
@@ -57,12 +54,11 @@ fn html_redirect(base: &Url, html: &str) -> Option<Url> {
     }
     // A visible Portal link is also safe to follow; do not follow arbitrary page links.
     for node in doc.select("a[href]").nodes() {
-        if let Some(href) = node.attr("href") {
-            if let Ok(url) = base.join(&href) {
-                if url.path().contains(ENTRY) {
-                    return Some(url);
-                }
-            }
+        if let Some(href) = node.attr("href")
+            && let Ok(url) = base.join(&href)
+            && url.path().contains(ENTRY)
+        {
+            return Some(url);
         }
     }
     None
@@ -169,11 +165,13 @@ mod tests {
                 .path(),
             "/login"
         );
-        assert!(html_redirect(
-            &base(),
-            "<script>window.location.href='/login'+secret;</script>"
-        )
-        .is_none());
+        assert!(
+            html_redirect(
+                &base(),
+                "<script>window.location.href='/login'+secret;</script>"
+            )
+            .is_none()
+        );
         assert_eq!(
             html_redirect(
                 &base(),
@@ -225,10 +223,12 @@ mod tests {
                 .await,
             Err(AppError::DiscoveryNotFound)
         ));
-        assert!(client
-            .discover_probes(&[base.join("/probe").unwrap(), base.join("/backup").unwrap()])
-            .await
-            .is_ok());
+        assert!(
+            client
+                .discover_probes(&[base.join("/probe").unwrap(), base.join("/backup").unwrap()])
+                .await
+                .is_ok()
+        );
     }
     #[tokio::test]
     async fn rejects_foreign_portal_and_cycles() {

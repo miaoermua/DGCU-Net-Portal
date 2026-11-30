@@ -1,8 +1,8 @@
-use crate::{network::NetworkContext, validate_url, AppError, PortalClient};
+use crate::{AppError, PortalClient, network::NetworkContext, validate_url};
 use dom_query::Document;
 use serde::Serialize;
 use std::{collections::BTreeMap, time::Duration};
-use tokio::time::{sleep, timeout, Instant};
+use tokio::time::{Instant, sleep, timeout};
 use url::Url;
 use zeroize::Zeroizing;
 
@@ -515,8 +515,10 @@ mod tests {
             .find(|request| request.contains("usrname="))
             .unwrap();
         assert!(initial.contains("basip=192.0.2.88"));
-        assert!(requests
-            .iter()
-            .any(|request| request.contains("paip=192.0.2.66")));
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.contains("paip=192.0.2.66"))
+        );
     }
 }

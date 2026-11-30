@@ -1,10 +1,9 @@
 use clap::{Parser, Subcommand};
 use portal_cli::{
-    daemon,
+    Credential, daemon,
     ipc::{self, Request},
     network, service,
     settings::{PollJitter, ReconnectMode, RefreshPolicy, Settings},
-    Credential,
 };
 use std::io::{self, Write};
 
@@ -210,18 +209,20 @@ fn account_outcome(password: Result<(), String>, reload: ReloadOutcome) -> Accou
         (Ok(()), ReloadOutcome::Rejected(reason)) => {
             AccountOutcome::SavedWithoutReload(format!("后台拒绝重新加载：{reason}"))
         }
-        (Ok(()), ReloadOutcome::Unreachable(reason)) => AccountOutcome::SavedWithoutReload(format!(
-            "后台未运行或无法连接（{reason}），新配置将在下次启动时生效"
-        )),
+        (Ok(()), ReloadOutcome::Unreachable(reason)) => AccountOutcome::SavedWithoutReload(
+            format!("后台未运行或无法连接（{reason}），新配置将在下次启动时生效"),
+        ),
         (Err(error), ReloadOutcome::Reloaded) => {
             AccountOutcome::PasswordFailed(format!("配置已保存并重新加载，但密码保存失败：{error}"))
         }
         (Err(error), ReloadOutcome::Rejected(reason)) => AccountOutcome::PasswordFailed(format!(
             "配置已保存，但密码保存失败：{error}；后台也拒绝重新加载：{reason}"
         )),
-        (Err(error), ReloadOutcome::Unreachable(reason)) => AccountOutcome::PasswordFailed(format!(
-            "配置已保存，但密码保存失败：{error}；后台未运行或无法连接（{reason}），新配置将在下次启动时生效"
-        )),
+        (Err(error), ReloadOutcome::Unreachable(reason)) => {
+            AccountOutcome::PasswordFailed(format!(
+                "配置已保存，但密码保存失败：{error}；后台未运行或无法连接（{reason}），新配置将在下次启动时生效"
+            ))
+        }
     }
 }
 

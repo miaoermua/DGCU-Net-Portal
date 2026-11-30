@@ -3,7 +3,7 @@ members = ["crates/portal-cli", "crates/portal-gui"]
 resolver = "2"
 
 [workspace.package]
-edition = "2021"
+edition = "2024"
 license = "GPL-3.0-only"
 version = "0.5.19"
 

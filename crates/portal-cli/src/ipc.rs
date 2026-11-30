@@ -1,6 +1,6 @@
 use interprocess::local_socket::{
-    tokio::{prelude::*, Stream},
     GenericNamespaced,
+    tokio::{Stream, prelude::*},
 };
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};

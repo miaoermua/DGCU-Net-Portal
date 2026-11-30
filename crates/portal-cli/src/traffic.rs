@@ -106,9 +106,11 @@ mod tests {
         // 会话消失：列表里不再有 id 1。
         rates.update(&[]);
         // 同一 id 再次出现，必须重新采样而不是接着上一段算。
-        assert!(rates.update(&[session("1", 90, 200, 2000)])["1"]
-            .download_bps
-            .is_none());
+        assert!(
+            rates.update(&[session("1", 90, 200, 2000)])["1"]
+                .download_bps
+                .is_none()
+        );
     }
 
     /// `clear()` 是「关掉流量统计」时的复位：不留基线，下次打开重新采样。
@@ -117,9 +119,11 @@ mod tests {
         let mut rates = AccountingRates::default();
         rates.update(&[session("1", 60, 100, 1000)]);
         rates.clear();
-        assert!(rates.update(&[session("1", 120, 700, 7000)])["1"]
-            .download_bps
-            .is_none());
+        assert!(
+            rates.update(&[session("1", 120, 700, 7000)])["1"]
+                .download_bps
+                .is_none()
+        );
     }
 
     /// 时间没有推进就不给速率：界面显示的秒数也会一并为空，

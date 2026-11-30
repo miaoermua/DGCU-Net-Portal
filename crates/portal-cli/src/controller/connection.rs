@@ -5,11 +5,11 @@
 //! 共享原语，由轮询和重拨自行调用。
 use super::{Controller, Snapshot};
 use crate::{
+    AppError, CmccContext, Credential, PortalClient, PortalLoginOutcome,
     cmcc::Phase,
     settings::{CredentialStore, ReconnectMode},
-    AppError, CmccContext, Credential, PortalClient, PortalLoginOutcome,
 };
-use std::net::IpAddr;
+use std::{collections::HashSet, net::IpAddr};
 
 impl Controller {
     pub async fn connect<F: Fn(Phase)>(
@@ -91,33 +91,33 @@ impl Controller {
                 None
             }
         };
-        if let Some(rows) = baseline.as_ref() {
-            if let Some(id) = Self::unique_local_session(rows, network.as_ref()) {
-                self.api = Some(api);
-                self.rows = rows.clone();
-                self.selected = Some(id);
-                self.awaiting_session = None;
-                self.missing = 0;
-                self.status = "session_online".into();
-                self.message = "已恢复本机对应的在线会话".into();
-                // 自动重拨走的也是 connect，但不会先 `clear()`；这里是成功恢复
-                // 的分支，旧的"会话丢失"结论必须失效，否则 `snapshot()` 会继续
-                // 把旧告警压在"已恢复"之上。抢占保护则只由显式恢复解除：
-                // 自动路径在保护期间根本不会走到这里。
-                self.loss = None;
-                if !self.reconnecting {
-                    self.lift_eviction_protection();
-                }
-                self.paused = self.settings.reconnect_mode == ReconnectMode::Disabled;
-                // 凭据只存在控制器内存里；只要开了重连就保留，与密码是否落盘无关。
-                if self.settings.reconnect_mode != ReconnectMode::Disabled {
-                    self.credential = Some(credential);
-                }
-                // 绑定到会话就立刻建立计费基线：既不会把连接前的历史样本算进来，
-                // 也不用再等满两轮结算才有第一个读数。
-                self.seed_rate_baseline();
-                return Ok(self.snapshot());
+        if let Some(rows) = baseline.as_ref()
+            && let Some(id) = Self::unique_local_session(rows, network.as_ref())
+        {
+            self.api = Some(api);
+            self.rows = rows.clone();
+            self.selected = Some(id);
+            self.awaiting_session = None;
+            self.missing = 0;
+            self.status = "session_online".into();
+            self.message = "已恢复本机对应的在线会话".into();
+            // 自动重拨走的也是 connect，但不会先 `clear()`；这里是成功恢复
+            // 的分支，旧的"会话丢失"结论必须失效，否则 `snapshot()` 会继续
+            // 把旧告警压在"已恢复"之上。抢占保护则只由显式恢复解除：
+            // 自动路径在保护期间根本不会走到这里。
+            self.loss = None;
+            if !self.reconnecting {
+                self.lift_eviction_protection();
             }
+            self.paused = self.settings.reconnect_mode == ReconnectMode::Disabled;
+            // 凭据只存在控制器内存里；只要开了重连就保留，与密码是否落盘无关。
+            if self.settings.reconnect_mode != ReconnectMode::Disabled {
+                self.credential = Some(credential);
+            }
+            // 绑定到会话就立刻建立计费基线：既不会把连接前的历史样本算进来，
+            // 也不用再等满两轮结算才有第一个读数。
+            self.seed_rate_baseline();
+            return Ok(self.snapshot());
         }
         let outcome = if backend_only {
             None
@@ -208,9 +208,17 @@ impl Controller {
             self.missing = 0;
         }
         // Retain the pre-login baseline until accounting reports the new session.
+        // 认证前的基线查询失败（baseline 为 None）时没有可靠的"旧会话集合"：
+        // - 代拨成功必然新建会话，把基线视为空集，后续轮询看到唯一新增时由
+        //   `bind_new_session` 自动绑定（走的就是会话查询，不重新认证）；
+        // - Direct 没有新建会话，唯一一条可能属于其他设备，不盲绑，
+        //   只认上面的 IP 匹配或用户显式选择。
         if outcome.is_some() {
-            self.awaiting_session =
-                baseline.map(|rows| rows.iter().map(|row| row.radacctid.clone()).collect());
+            self.awaiting_session = match (baseline.as_deref(), outcome) {
+                (Some(rows), _) => Some(rows.iter().map(|row| row.radacctid.clone()).collect()),
+                (None, Some(PortalLoginOutcome::Dialed)) => Some(HashSet::new()),
+                (None, _) => None,
+            };
             self.bind_new_session();
         }
         self.status = if self.selected.is_some() && outcome.is_none() {
@@ -221,25 +229,37 @@ impl Controller {
             "backend"
         }
         .into();
-        // 认证成功和"绑定到哪一条会话"是两件独立的事：多会话时 bind_new_session
-        // 会放弃自动绑定以免挑错，但认证本身仍然成功。此时提示必须同时说清这两点，
-        // 否则用户看到"已确认成功"、流量却是空的，没有任何线索知道要自己选。
+        // 认证成功和"绑定到哪一条会话"是两件独立的事：多条会话时要用户选择；
+        // 空列表或查询失败都只是"后台还没同步出可管理会话"，统一提示等待，
+        // 由既有轮询继续用 /sessions 查询恢复，不当成断线、不触发重连。
         let bound = self.selected.is_some();
+        let waiting = !bound && self.rows.is_empty();
         self.message = match outcome {
             Some(PortalLoginOutcome::Dialed) if bound => "Portal 与代拨均已确认成功",
+            Some(PortalLoginOutcome::Dialed) if waiting => {
+                if query_failed {
+                    "认证成功，正在等待后台同步（会话查询失败，稍后自动重试）"
+                } else {
+                    "认证成功，正在等待后台同步"
+                }
+            }
             Some(PortalLoginOutcome::Dialed) => {
                 "Portal 与代拨均已确认成功，但尚未绑定管理会话；请在会话列表中选择"
             }
             Some(_) if bound => "Portal 已确认成功",
+            Some(_) if waiting => {
+                if query_failed {
+                    "认证成功，正在等待后台同步（会话查询失败，稍后自动重试）"
+                } else {
+                    "认证成功，正在等待后台同步"
+                }
+            }
             Some(_) => "Portal 已确认成功，但尚未绑定管理会话；请在会话列表中选择",
             None if bound => "已登录后台并恢复本机对应的在线会话",
+            None if waiting => "已登录后台，正在等待后台同步",
             None => "已登录用户后台；请选择要管理的会话",
         }
         .into();
-        if query_failed {
-            self.message
-                .push_str("；后台会话查询暂不可用，稍后自动重试");
-        }
         self.paused = self.settings.reconnect_mode == ReconnectMode::Disabled || outcome.is_none();
         // 连接成功是新开始：旧的"会话已消失"事实结论失效，不再压住后续提示。
         self.loss = None;
