@@ -9,7 +9,7 @@ use crate::{
     settings::{CredentialStore, ReconnectMode},
     AppError, CmccContext, Credential, PortalClient, PortalLoginOutcome,
 };
-use std::net::IpAddr;
+use std::{collections::HashSet, net::IpAddr};
 
 impl Controller {
     pub async fn connect<F: Fn(Phase)>(
@@ -208,9 +208,17 @@ impl Controller {
             self.missing = 0;
         }
         // Retain the pre-login baseline until accounting reports the new session.
+        // 认证前的基线查询失败（baseline 为 None）时没有可靠的"旧会话集合"：
+        // - 代拨成功必然新建会话，把基线视为空集，后续轮询看到唯一新增时由
+        //   `bind_new_session` 自动绑定（走的就是会话查询，不重新认证）；
+        // - Direct 没有新建会话，唯一一条可能属于其他设备，不盲绑，
+        //   只认上面的 IP 匹配或用户显式选择。
         if outcome.is_some() {
-            self.awaiting_session =
-                baseline.map(|rows| rows.iter().map(|row| row.radacctid.clone()).collect());
+            self.awaiting_session = match (baseline.as_deref(), outcome) {
+                (Some(rows), _) => Some(rows.iter().map(|row| row.radacctid.clone()).collect()),
+                (None, Some(PortalLoginOutcome::Dialed)) => Some(HashSet::new()),
+                (None, _) => None,
+            };
             self.bind_new_session();
         }
         self.status = if self.selected.is_some() && outcome.is_none() {
@@ -221,25 +229,37 @@ impl Controller {
             "backend"
         }
         .into();
-        // 认证成功和"绑定到哪一条会话"是两件独立的事：多会话时 bind_new_session
-        // 会放弃自动绑定以免挑错，但认证本身仍然成功。此时提示必须同时说清这两点，
-        // 否则用户看到"已确认成功"、流量却是空的，没有任何线索知道要自己选。
+        // 认证成功和"绑定到哪一条会话"是两件独立的事：多条会话时要用户选择；
+        // 空列表或查询失败都只是"后台还没同步出可管理会话"，统一提示等待，
+        // 由既有轮询继续用 /sessions 查询恢复，不当成断线、不触发重连。
         let bound = self.selected.is_some();
+        let waiting = !bound && self.rows.is_empty();
         self.message = match outcome {
             Some(PortalLoginOutcome::Dialed) if bound => "Portal 与代拨均已确认成功",
+            Some(PortalLoginOutcome::Dialed) if waiting => {
+                if query_failed {
+                    "认证成功，正在等待后台同步（会话查询失败，稍后自动重试）"
+                } else {
+                    "认证成功，正在等待后台同步"
+                }
+            }
             Some(PortalLoginOutcome::Dialed) => {
                 "Portal 与代拨均已确认成功，但尚未绑定管理会话；请在会话列表中选择"
             }
             Some(_) if bound => "Portal 已确认成功",
+            Some(_) if waiting => {
+                if query_failed {
+                    "认证成功，正在等待后台同步（会话查询失败，稍后自动重试）"
+                } else {
+                    "认证成功，正在等待后台同步"
+                }
+            }
             Some(_) => "Portal 已确认成功，但尚未绑定管理会话；请在会话列表中选择",
             None if bound => "已登录后台并恢复本机对应的在线会话",
+            None if waiting => "已登录后台，正在等待后台同步",
             None => "已登录用户后台；请选择要管理的会话",
         }
         .into();
-        if query_failed {
-            self.message
-                .push_str("；后台会话查询暂不可用，稍后自动重试");
-        }
         self.paused = self.settings.reconnect_mode == ReconnectMode::Disabled || outcome.is_none();
         // 连接成功是新开始：旧的"会话已消失"事实结论失效，不再压住后续提示。
         self.loss = None;

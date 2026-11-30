@@ -62,6 +62,8 @@ pub(crate) struct Mock {
     /// 要复现「认证才产生新会话」，这两次必须给出不同结果，所以这里是个队列
     /// 而不是单个集合。留空时和真实环境「还没有任何在线会话」一致。
     sessions: Arc<Mutex<Vec<Vec<serde_json::Value>>>>,
+    /// 打开后 `onlinelog` 一律返回失败信封：复现「登录成功但会话查询失败」。
+    fail_sessions: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
 }
 impl Drop for Mock {
@@ -85,6 +87,8 @@ impl Mock {
         let req2 = requests.clone();
         let sessions: Arc<Mutex<Vec<Vec<serde_json::Value>>>> = Arc::new(Mutex::new(Vec::new()));
         let sessions2 = sessions.clone();
+        let fail_sessions = Arc::new(AtomicBool::new(false));
+        let fail_sessions2 = fail_sessions.clone();
         let handle = thread::spawn(move || {
             let mut onlinelog_calls = 0usize;
             while !stop2.load(Ordering::Relaxed) {
@@ -196,7 +200,9 @@ impl Mock {
                     extra = "Set-Cookie: backend=synthetic; Path=/\r\n".into();
                     r#"{"v":{"success":1},"d":[]}"#.into()
                 } else if path.contains("onlinelog") {
-                    if request.contains("backend=synthetic") {
+                    if request.contains("backend=synthetic")
+                        && !fail_sessions2.load(Ordering::Relaxed)
+                    {
                         let script = sessions2.lock().unwrap();
                         let rows = match script.as_slice() {
                             [] => Vec::new(),
@@ -236,6 +242,7 @@ impl Mock {
             stop,
             requests,
             sessions,
+            fail_sessions,
             handle: Some(handle),
         }
     }
@@ -243,6 +250,14 @@ impl Mock {
     /// `[认证前, 认证后]` 两组。传空（默认）表示始终没有在线会话。
     pub(crate) fn script_sessions(&self, snapshots: Vec<Vec<serde_json::Value>>) {
         *self.sessions.lock().unwrap() = snapshots;
+    }
+    /// 让 `onlinelog` 一律返回失败信封（不消费脚本帧）。
+    pub(crate) fn fail_session_queries(&self) {
+        self.fail_sessions.store(true, Ordering::Relaxed);
+    }
+    /// 恢复 `onlinelog` 的正常脚本行为。
+    pub(crate) fn allow_session_queries(&self) {
+        self.fail_sessions.store(false, Ordering::Relaxed);
     }
     pub(crate) fn context(&self) -> CmccContext {
         CmccContext::from_portal_url(&format!(

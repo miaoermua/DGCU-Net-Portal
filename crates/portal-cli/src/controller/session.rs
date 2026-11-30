@@ -268,6 +268,16 @@ impl Controller {
     /// 之后就无从知道是哪条会话消失、原因是什么。
     fn observe_session(&mut self, count: bool) {
         let Some(id) = self.selected.clone() else {
+            // 等待后台同步期间没有管理目标：成功采集但列表仍为空时保持统一的
+            // 等待提示，避免上一次轮询失败的错误文案一直压着「正在等待」。
+            // 这里只走会话查询的既有路径，不累计缺失、不触发重连。
+            if self.rows.is_empty()
+                && self.loss.is_none()
+                && self.status == "accepted"
+                && self.message != "认证成功，正在等待后台同步"
+            {
+                self.message = "认证成功，正在等待后台同步".into();
+            }
             return;
         };
         if self.rows.iter().any(|row| row.radacctid == id) {

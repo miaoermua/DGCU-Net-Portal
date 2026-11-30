@@ -433,10 +433,11 @@ async fn portal_success_with_multiple_new_sessions_asks_for_a_choice() {
     // 否则会跨过 redial_tick 的 missing >= 3 阈值去重连。
     assert_eq!(c.missing, 0);
 }
-/// 认证成功、会计系统还没上报任何会话：保留成功状态，等后续轮询绑定。
+/// Portal/代拨成功但后台暂未上报会话（空列表）：统一提示等待后台同步，
+/// 不提示用户去选择一条不存在的会话，也不累计缺失或触发重连。
 #[tokio::test]
-async fn portal_success_without_new_sessions_keeps_success() {
-    let mock = crate::tests::Mock::new("direct");
+async fn portal_success_with_empty_backend_session_list_is_explicit() {
+    let mock = crate::tests::Mock::new("dial");
     mock.script_sessions(vec![vec![], vec![]]);
     let mut c = Controller {
         settings: Settings {
@@ -456,15 +457,181 @@ async fn portal_success_without_new_sessions_keeps_success() {
         .await
         .unwrap();
     assert!(snap.authenticated, "没有新会话不等于认证失败");
+    assert_eq!(snap.status, "accepted");
     assert_eq!(snap.selected_id, None, "也不能伪造已绑定状态");
+    assert_eq!(snap.message, "认证成功，正在等待后台同步");
+    assert!(!snap.message.contains("选择"), "{}", snap.message);
+    assert_eq!(c.missing, 0, "等待同步不算掉线");
+    // 保持等待态：后续轮询一旦看到唯一新增会话就能自动绑定。
+    assert!(c.awaiting_session.is_some());
+    assert!(c.awaiting_session.as_ref().unwrap().is_empty());
+}
+
+/// 等待同步期间由既有会话查询恢复：后台开始上报唯一新增会话后自动绑定，
+/// 全程只走 /sessions 轮询，不重新登录、不重新代拨。
+#[tokio::test]
+async fn waiting_state_recovers_through_session_queries_only() {
+    let mock = crate::tests::Mock::new("dial");
+    // 认证前基线为空、认证后仍为空；第三帧（worker 轮询）才上报新会话。
+    mock.script_sessions(vec![
+        vec![],
+        vec![],
+        vec![crate::tests::session_json("new", "192.0.2.2")],
+    ]);
+    let mut c = Controller {
+        settings: Settings {
+            server: mock.base.clone(),
+            reconnect_mode: ReconnectMode::NewSession,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    c.resolve_network = Arc::new(|_| Ok(Some(context("127.0.0.1"))));
+    let snap = c
+        .connect(
+            Credential::new("test-user".into(), "test-password".into()),
+            "",
+            false,
+            |_| {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(snap.message, "认证成功，正在等待后台同步");
+
+    // 模拟 5 秒 worker 的一轮采集：走同一条锁外会话查询。
+    let ticket = c.begin_collect().expect("需要后台客户端");
+    let result = Controller::collect(&ticket).await;
+    let rows = result.rows.as_ref().expect("恢复后查询必须成功");
+    assert_eq!(rows.len(), 1);
+    c.finish_session_collect(ticket, result, |_| {}).await;
+    assert_eq!(c.selected.as_deref(), Some("new"), "唯一新增要自动绑定");
+    assert_eq!(c.status, "session_online");
+    assert_eq!(c.message, "所选会话在后台在线列表中");
+    assert_eq!(c.missing, 0);
+
+    // 只允许发生一次后台登录与一次代拨：恢复期间没有重复认证。
+    let requests = mock.requests.lock().unwrap();
+    let logins = requests
+        .iter()
+        .filter(|request| request.contains("user_login"))
+        .count();
+    assert_eq!(logins, 1, "恢复不得重新登录后台");
+    let dials = requests
+        .iter()
+        .filter(|request| request.contains("cmcc_login_value"))
+        .count();
+    assert_eq!(dials, 1, "恢复不得重新代拨");
+    assert_eq!(c.attempts, 0, "不得触发自动重拨");
+    assert!(c.credential.is_some(), "凭据原样保留");
+}
+
+/// 认证后的会话查询失败：同样进入等待同步（文案要能区分查询失败），
+/// 并且失败只靠既有轮询重试，不升级成断线重连去重新认证。
+#[tokio::test]
+async fn failing_session_queries_wait_without_reconnecting() {
+    let mock = crate::tests::Mock::new("dial");
+    mock.fail_session_queries();
+    let mut c = Controller {
+        settings: Settings {
+            server: mock.base.clone(),
+            reconnect_mode: ReconnectMode::NewSession,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    c.resolve_network = Arc::new(|_| Ok(Some(context("127.0.0.1"))));
+    let snap = c
+        .connect(
+            Credential::new("test-user".into(), "test-password".into()),
+            "",
+            false,
+            |_| {},
+        )
+        .await
+        .unwrap();
+    assert!(snap.authenticated, "查询失败不等于认证失败");
+    assert_eq!(snap.selected_id, None);
     assert!(
-        snap.message.contains("尚未绑定管理会话"),
+        snap.message.contains("认证成功，正在等待后台同步"),
         "{}",
         snap.message
     );
-    // 保持等待态：后续轮询一旦看到唯一新增会话就能自动绑定。
+    assert!(
+        snap.message.contains("会话查询失败"),
+        "查询失败要与正常空数据区分：{}",
+        snap.message
+    );
+    assert!(!snap.message.contains("选择"), "{}", snap.message);
+    // 代拨成功但基线查询失败：等待基线视为空集，恢复后仍可自动绑定。
     assert!(c.awaiting_session.is_some());
+
+    // 等待态下轮询继续失败：不推进自愈重连，凭据保留给恢复后的轮询。
+    let ticket = c.begin_collect().expect("需要后台客户端");
+    let result = Controller::collect(&ticket).await;
+    assert!(result.rows.is_err());
+    c.finish_session_collect(ticket, result, |_| {}).await;
+    assert_eq!(c.network_attempts, 0, "未绑定会话时不得自愈重连");
+    assert_eq!(c.attempts, 0);
+    assert!(c.credential.is_some());
+    assert_eq!(c.missing, 0);
+
+    // 查询恢复（后台开始上报唯一新增会话）后走会话查询自动绑定。
+    // 查询恢复但仍为空：回到统一等待文案，临时失败提示不残留。
+    mock.allow_session_queries();
+    mock.script_sessions(vec![vec![]]);
+    let ticket = c.begin_collect().expect("需要后台客户端");
+    let result = Controller::collect(&ticket).await;
+    c.finish_session_collect(ticket, result, |_| {}).await;
+    assert_eq!(c.status, "accepted");
+    assert!(c.selected.is_none());
+    assert_eq!(
+        c.message, "认证成功，正在等待后台同步",
+        "轮询恢复后提示要回到统一的等待文案"
+    );
+
+    mock.script_sessions(vec![vec![crate::tests::session_json("new", "192.0.2.2")]]);
+    let ticket = c.begin_collect().expect("需要后台客户端");
+    let result = Controller::collect(&ticket).await;
+    c.finish_session_collect(ticket, result, |_| {}).await;
+    assert_eq!(c.selected.as_deref(), Some("new"));
+    assert_eq!(c.status, "session_online");
+    let requests = mock.requests.lock().unwrap();
+    let logins = requests
+        .iter()
+        .filter(|request| request.contains("user_login"))
+        .count();
+    assert_eq!(logins, 1, "全程只有连接时那一次后台登录");
 }
+
+/// 正常已绑定会话遇到可恢复轮询失败：仍按原有自愈路径重建连接。
+/// 「未绑定不自愈」的门槛只针对等待后台同步，不能误伤正常连接。
+#[tokio::test]
+async fn bound_session_poll_failure_still_self_heals() {
+    let mut c = Controller::new(Settings {
+        server: "http://127.0.0.1:1/lfradius/".into(),
+        reconnect_mode: ReconnectMode::NewSession,
+        // 关掉探测：死端口上探测会先绕一圈公共地址，拖慢用例。
+        probe_enabled: false,
+        ..Default::default()
+    });
+    c.api = Some(PortalClient::new("http://127.0.0.1:1/lfradius/").unwrap());
+    c.rows = vec![row("acct-1", 60, 0, 0)];
+    c.selected = Some("acct-1".into());
+    c.status = "session_online".into();
+    c.paused = false;
+    c.credential = Some(Credential::new("test-user".into(), "test-password".into()));
+    c.resolve_network = Arc::new(|_| Ok(Some(context("127.0.0.1"))));
+
+    let ticket = c.begin_collect().expect("需要后台客户端");
+    let result = Controller::collect(&ticket).await;
+    assert!(result.rows.is_err(), "端口 1 上不会有后台");
+    c.finish_session_collect(ticket, result, |_| {}).await;
+    assert_eq!(c.network_attempts, 1, "已绑定会话的可恢复失败仍要自愈");
+    assert_eq!(c.selected.as_deref(), Some("acct-1"), "失败不能丢掉绑定");
+    assert!(c.credential.is_some());
+    assert!(!c.paused, "网络失败不该像认证被拒那样停下");
+}
+
 /// 仅登录后台（不认证）：沿用原有提示，要求用户自己选会话。
 #[tokio::test]
 async fn backend_only_login_asks_for_a_session_choice() {
