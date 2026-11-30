@@ -5,9 +5,9 @@
 //! 共享原语，由轮询和重拨自行调用。
 use super::{Controller, Snapshot};
 use crate::{
+    AppError, CmccContext, Credential, PortalClient, PortalLoginOutcome,
     cmcc::Phase,
     settings::{CredentialStore, ReconnectMode},
-    AppError, CmccContext, Credential, PortalClient, PortalLoginOutcome,
 };
 use std::{collections::HashSet, net::IpAddr};
 
@@ -91,33 +91,33 @@ impl Controller {
                 None
             }
         };
-        if let Some(rows) = baseline.as_ref() {
-            if let Some(id) = Self::unique_local_session(rows, network.as_ref()) {
-                self.api = Some(api);
-                self.rows = rows.clone();
-                self.selected = Some(id);
-                self.awaiting_session = None;
-                self.missing = 0;
-                self.status = "session_online".into();
-                self.message = "已恢复本机对应的在线会话".into();
-                // 自动重拨走的也是 connect，但不会先 `clear()`；这里是成功恢复
-                // 的分支，旧的"会话丢失"结论必须失效，否则 `snapshot()` 会继续
-                // 把旧告警压在"已恢复"之上。抢占保护则只由显式恢复解除：
-                // 自动路径在保护期间根本不会走到这里。
-                self.loss = None;
-                if !self.reconnecting {
-                    self.lift_eviction_protection();
-                }
-                self.paused = self.settings.reconnect_mode == ReconnectMode::Disabled;
-                // 凭据只存在控制器内存里；只要开了重连就保留，与密码是否落盘无关。
-                if self.settings.reconnect_mode != ReconnectMode::Disabled {
-                    self.credential = Some(credential);
-                }
-                // 绑定到会话就立刻建立计费基线：既不会把连接前的历史样本算进来，
-                // 也不用再等满两轮结算才有第一个读数。
-                self.seed_rate_baseline();
-                return Ok(self.snapshot());
+        if let Some(rows) = baseline.as_ref()
+            && let Some(id) = Self::unique_local_session(rows, network.as_ref())
+        {
+            self.api = Some(api);
+            self.rows = rows.clone();
+            self.selected = Some(id);
+            self.awaiting_session = None;
+            self.missing = 0;
+            self.status = "session_online".into();
+            self.message = "已恢复本机对应的在线会话".into();
+            // 自动重拨走的也是 connect，但不会先 `clear()`；这里是成功恢复
+            // 的分支，旧的"会话丢失"结论必须失效，否则 `snapshot()` 会继续
+            // 把旧告警压在"已恢复"之上。抢占保护则只由显式恢复解除：
+            // 自动路径在保护期间根本不会走到这里。
+            self.loss = None;
+            if !self.reconnecting {
+                self.lift_eviction_protection();
             }
+            self.paused = self.settings.reconnect_mode == ReconnectMode::Disabled;
+            // 凭据只存在控制器内存里；只要开了重连就保留，与密码是否落盘无关。
+            if self.settings.reconnect_mode != ReconnectMode::Disabled {
+                self.credential = Some(credential);
+            }
+            // 绑定到会话就立刻建立计费基线：既不会把连接前的历史样本算进来，
+            // 也不用再等满两轮结算才有第一个读数。
+            self.seed_rate_baseline();
+            return Ok(self.snapshot());
         }
         let outcome = if backend_only {
             None

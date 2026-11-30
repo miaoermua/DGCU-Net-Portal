@@ -3,7 +3,7 @@
 //! 只依赖 `Controller` 上的共享原语，不感知重拨调度——掉线判定写完状态就
 //! 结束，是否重拨由 `reconnect` 决定。
 use super::{Controller, LossKind, NetworkResolver, Snapshot};
-use crate::{network, AppError, OnlineSession, PortalClient};
+use crate::{AppError, OnlineSession, PortalClient, network};
 use std::{
     collections::HashMap,
     net::IpAddr,
@@ -104,13 +104,13 @@ impl Controller {
         let network = resolve_off_lock(ticket.resolver.clone(), ticket.interface.clone()).await;
         let mut client = ticket.api.clone();
         let mut rebound = false;
-        if let Ok(current) = &network {
-            if current != &ticket.bound {
-                let local = current
-                    .as_ref()
-                    .and_then(|context| context.ipv4.parse::<IpAddr>().ok());
-                rebound = client.rebind(local).is_ok();
-            }
+        if let Ok(current) = &network
+            && current != &ticket.bound
+        {
+            let local = current
+                .as_ref()
+                .and_then(|context| context.ipv4.parse::<IpAddr>().ok());
+            rebound = client.rebind(local).is_ok();
         }
         let rows = client.sessions().await;
         CollectResult {

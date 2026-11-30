@@ -9,7 +9,7 @@
 //! 只在那张虚拟网卡内可路由。此时把源地址钉在物理网卡上，数据包必然
 //! 打不通，可用户的上网恰恰是正常的——这是代理接管，不是校园网故障。
 //! 因此绑定路径无响应时，再按系统实际路由测一次才下结论。
-use crate::{network, settings::Settings, validate_url, AppError};
+use crate::{AppError, network, settings::Settings, validate_url};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -168,7 +168,7 @@ pub async fn run(settings: &Settings) -> Result<Diagnostic, AppError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{classify_probe, combine_internet, Reachability};
+    use super::{Reachability, classify_probe, combine_internet};
 
     #[test]
     fn successful_probe_page_is_reachable() {

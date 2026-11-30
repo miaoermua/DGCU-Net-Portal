@@ -339,8 +339,10 @@ mod tests {
             "password=SYNTHETIC-SECRET",
         ));
         logs.error(&crate::AppError::Timeout("token=SYNTHETIC-SECRET"));
-        assert!(!serde_json::to_string(&logs.entries())
-            .unwrap()
-            .contains("SYNTHETIC-SECRET"));
+        assert!(
+            !serde_json::to_string(&logs.entries())
+                .unwrap()
+                .contains("SYNTHETIC-SECRET")
+        );
     }
 }

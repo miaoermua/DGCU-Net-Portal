@@ -1,4 +1,4 @@
-use crate::{validate_url, DEFAULT_SERVER};
+use crate::{DEFAULT_SERVER, validate_url};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -218,12 +218,11 @@ impl Settings {
         };
         // 0.4.7 及以前只有 tray_startup 布尔、没有 run_mode；缺字段时按旧值升级，
         // 免得老配置被默认值悄悄换成另一种退出行为。
-        if let Ok(raw) = serde_json::from_slice::<serde_json::Value>(bytes) {
-            if raw.get("run_mode").is_none()
-                && raw.get("tray_startup").and_then(serde_json::Value::as_bool) == Some(true)
-            {
-                value.run_mode = RunMode::TrayStartup;
-            }
+        if let Ok(raw) = serde_json::from_slice::<serde_json::Value>(bytes)
+            && raw.get("run_mode").is_none()
+            && raw.get("tray_startup").and_then(serde_json::Value::as_bool) == Some(true)
+        {
+            value.run_mode = RunMode::TrayStartup;
         }
         value
     }

@@ -3,8 +3,8 @@ use std::{
     io::{Read, Write},
     net::TcpListener,
     sync::{
-        atomic::{AtomicBool, Ordering},
         Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
     },
     thread,
 };
@@ -139,7 +139,9 @@ impl Mock {
                 let mut status = 200;
                 let mut extra = String::new();
                 let reply = if mode.starts_with("discovery") && path == "/probe" {
-                    let portal=format!("{base2}libs/portal/unify/portal.php/login/main/nasid/4/?clientmac=synthetic-secret&clientip=192.0.2.7");
+                    let portal = format!(
+                        "{base2}libs/portal/unify/portal.php/login/main/nasid/4/?clientmac=synthetic-secret&clientip=192.0.2.7"
+                    );
                     match mode {
                         "discovery-http" => {
                             status = 302;
@@ -171,7 +173,9 @@ impl Mock {
                     );
                     String::new()
                 } else if path.contains("main/nasid/") {
-                    format!("<form method='post' action='{base2}libs/portal/unify/portal.php/login/cmcc_login/'><input name='usrname'><input name='passwd'><input name='nasid' value='4'><input name='usrmac' value='02:00:00:00:00:01'><input name='usrip' value='192.0.2.2'><input name='basip' value='192.0.2.10'><input name='portal_version' value='1'><input name='portal_papchap' value='pap'><input name='success' value='{base2}libs/portal/unify/portal.php/login/success/'><input name='fail' value='{base2}libs/portal/unify/portal.php/login/fail/'></form>")
+                    format!(
+                        "<form method='post' action='{base2}libs/portal/unify/portal.php/login/cmcc_login/'><input name='usrname'><input name='passwd'><input name='nasid' value='4'><input name='usrmac' value='02:00:00:00:00:01'><input name='usrip' value='192.0.2.2'><input name='basip' value='192.0.2.10'><input name='portal_version' value='1'><input name='portal_papchap' value='pap'><input name='success' value='{base2}libs/portal/unify/portal.php/login/success/'><input name='fail' value='{base2}libs/portal/unify/portal.php/login/fail/'></form>"
+                    )
                 } else if path.ends_with("cmcc_login/") && body.starts_with("cmcc_login_value=") {
                     "<script>xhr.send(\"l=b3BhcXVl+/==\");</script>".into()
                 } else if path.ends_with("cmcc_login/") {
@@ -233,7 +237,10 @@ impl Mock {
                 } else {
                     "<div class='mbody'>登录成功</div>".into()
                 };
-                let response=format!("HTTP/1.1 {status} OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n{extra}\r\n{reply}",reply.len());
+                let response = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n{extra}\r\n{reply}",
+                    reply.len()
+                );
                 let _ = stream.write_all(response.as_bytes());
             }
         });
@@ -354,10 +361,11 @@ async fn backend_cookie_survives_across_commands() {
     assert!(client.sessions().await.is_err());
     client.login("test-user", "test-password").await.unwrap();
     assert!(client.clone().sessions().await.unwrap().is_empty());
-    assert!(logs
-        .entries()
-        .iter()
-        .any(|entry| entry.code == "backend.accepted"));
+    assert!(
+        logs.entries()
+            .iter()
+            .any(|entry| entry.code == "backend.accepted")
+    );
     let text = serde_json::to_string(&logs.entries()).unwrap();
     assert!(!text.contains("test-password"));
     assert!(!text.contains("test-user"));
@@ -378,10 +386,12 @@ async fn rebind_keeps_the_backend_cookie() {
 }
 #[test]
 fn base_url_is_normalized_for_relative_joins() {
-    assert!(normalize_base("http://172.18.100.65/lfradius")
-        .unwrap()
-        .as_str()
-        .ends_with("/lfradius/"));
+    assert!(
+        normalize_base("http://172.18.100.65/lfradius")
+            .unwrap()
+            .as_str()
+            .ends_with("/lfradius/")
+    );
     assert!(matches!(
         normalize_base("http://172.18.100.65/lfradius/?c=user"),
         Err(AppError::InvalidUrl)
@@ -394,22 +404,30 @@ fn base_url_is_normalized_for_relative_joins() {
 #[test]
 fn counters_use_accounting_seconds_not_poll_seconds() {
     let mut rates = traffic::AccountingRates::default();
-    assert!(rates.update(&[row("1", 60, 100, 1000)])["1"]
-        .download_bps
-        .is_none());
-    assert!(rates.update(&[row("1", 60, 100, 1000)])["1"]
-        .download_bps
-        .is_none());
+    assert!(
+        rates.update(&[row("1", 60, 100, 1000)])["1"]
+            .download_bps
+            .is_none()
+    );
+    assert!(
+        rates.update(&[row("1", 60, 100, 1000)])["1"]
+            .download_bps
+            .is_none()
+    );
     assert_eq!(
         rates.update(&[row("1", 120, 700, 7000)])["1"].download_bps,
         Some(100.0)
     );
-    assert!(rates.update(&[row("1", 120, 700, 7000)])["1"]
-        .download_bps
-        .is_none());
-    assert!(rates.update(&[row("2", 30, 80000, 80000)])["2"]
-        .download_bps
-        .is_none());
+    assert!(
+        rates.update(&[row("1", 120, 700, 7000)])["1"]
+            .download_bps
+            .is_none()
+    );
+    assert!(
+        rates.update(&[row("2", 30, 80000, 80000)])["2"]
+            .download_bps
+            .is_none()
+    );
 }
 #[test]
 fn parse_har_numbers_and_missing_ip() {

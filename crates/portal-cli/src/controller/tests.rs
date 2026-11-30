@@ -1,6 +1,6 @@
 use super::reconnect::ReconnectCheckpoint;
 use super::*;
-use crate::tests::{row, session_json, session_json_counters, Mock};
+use crate::tests::{Mock, row, session_json, session_json_counters};
 
 #[test]
 fn binds_unique_session_after_accounting_delay() {
@@ -1077,10 +1077,12 @@ async fn reconnect_disabled_still_monitors() {
 #[tokio::test]
 async fn eviction_hold_blocks_repeated_redial() {
     let mock = crate::tests::Mock::new("direct");
-    mock.script_sessions(vec![crowded_elsewhere()
-        .iter()
-        .map(|row| crate::tests::session_json(&row.radacctid, "203.0.113.11"))
-        .collect()]);
+    mock.script_sessions(vec![
+        crowded_elsewhere()
+            .iter()
+            .map(|row| crate::tests::session_json(&row.radacctid, "203.0.113.11"))
+            .collect(),
+    ]);
     let api = PortalClient::new(&mock.base).unwrap();
     api.login("test-user", "test-password").await.unwrap();
     let mut c = Controller {
@@ -3325,7 +3327,7 @@ async fn timed_collection_is_not_blocked_by_manual_refresh() {
 /// IPC 层的实际 Response：提交成功、被取代、被挡住、真正失败是四种不同文案。
 #[test]
 fn sessions_response_distinguishes_outcomes() {
-    use crate::daemon::{sessions_response, RefreshOutcome};
+    use crate::daemon::{RefreshOutcome, sessions_response};
     let mut c = Controller::default();
     let snapshot = c.snapshot();
 
@@ -3356,7 +3358,7 @@ fn sessions_response_distinguishes_outcomes() {
 /// 再把 `State::refresh()` 的返回值交给 IPC 翻译层，断言最终 Response 的文案与数据。
 #[tokio::test]
 async fn superseded_refresh_reports_latest_state_over_ipc() {
-    use crate::daemon::{sessions_response, State};
+    use crate::daemon::{State, sessions_response};
     let mock = Mock::new("direct");
     mock.script_sessions(vec![
         vec![],

@@ -1,13 +1,13 @@
 use crate::{
+    AppError, Credential,
     controller::{CollectClock, Controller, ManualRefresh, Snapshot},
     ipc::{RefreshState, Request, Response, SOCKET_NAME},
     logging::LogBuffer,
     settings::Settings,
-    AppError, Credential,
 };
 use interprocess::local_socket::{
-    tokio::{prelude::*, Listener, Stream},
     GenericNamespaced, ListenerOptions,
+    tokio::{Listener, Stream, prelude::*},
 };
 use std::{
     ops::{Deref, DerefMut},
@@ -15,7 +15,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    sync::{watch, Mutex, MutexGuard},
+    sync::{Mutex, MutexGuard, watch},
 };
 
 /// daemon 的共享状态：权威控制器，加上它最近一次完整投影的快照。
