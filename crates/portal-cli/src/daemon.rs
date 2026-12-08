@@ -263,16 +263,21 @@ pub(crate) async fn serve_on(
     let collect_state = state.clone();
     tokio::spawn(async move {
         loop {
-            let settings = collect_state.lock().await.settings.clone();
-            let delay = settings
-                .poll_jitter
-                .apply(std::time::Duration::from_secs(5));
+            let (base, jitter) = {
+                let controller = collect_state.lock().await;
+                (
+                    controller.collect_interval(),
+                    controller.settings.poll_jitter,
+                )
+            };
+            let delay = jitter.apply(base);
             tokio::time::sleep(delay).await;
             // 锁内领票 → 锁外请求 → 锁内提交：请求期间控制器锁是空的，
             // `Sessions`/`Up`/`Down` 不必排在一个 10 秒超时后面。
             collect_state.session_tick().await;
         }
     });
+    spawn_network_probe(state.clone());
     let rate_state = state.clone();
     tokio::spawn(async move {
         loop {
@@ -295,6 +300,73 @@ pub(crate) async fn serve_on(
             let _ = handle(stream, state, logs).await;
         });
     }
+}
+
+/// 校园网环境探测任务。
+///
+/// 只有在设置里打开开关时才启动：关闭时完全不探测，也不写网络状态，
+/// 采集周期保持原有的固定 5 秒。探测本身是 CIDR 匹配 + Portal TCP 可达性，
+/// 交给 `network::campus` 的纯函数做去抖；这里只负责取配置、执行探测、
+/// 把稳定状态写回控制器。
+fn spawn_network_probe(state: Arc<State>) {
+    tokio::spawn(async move {
+        use crate::network::campus::{
+            CampusNetworkDetector, NetworkObservation, PROBE_INTERVAL, in_campus_subnet,
+            parse_cidrs, probe_portal,
+        };
+
+        let mut detector = CampusNetworkDetector::new();
+        let mut generation = 0u64;
+        let mut last_ipv4: Option<std::net::Ipv4Addr> = None;
+        loop {
+            let (enabled, server, interface, cidrs) = {
+                let controller = state.lock().await;
+                (
+                    controller.settings.campus_network_detection,
+                    controller.settings.server.clone(),
+                    controller.settings.interface_name.clone(),
+                    parse_cidrs(&controller.settings.campus_cidrs),
+                )
+            };
+            if !enabled {
+                // 关闭时完全回退旧行为：重置为 Unknown，让采集周期回到固定 5 秒，
+                // 不留下任何可能影响控制器的旧环境状态。
+                detector = CampusNetworkDetector::new();
+                generation = 0;
+                last_ipv4 = None;
+                state
+                    .lock()
+                    .await
+                    .set_network_state(crate::network::campus::NetworkState::Unknown);
+                tokio::time::sleep(PROBE_INTERVAL).await;
+                continue;
+            }
+
+            let ipv4 = crate::network::resolve(&interface)
+                .ok()
+                .flatten()
+                .and_then(|ctx| ctx.ipv4.parse::<std::net::Ipv4Addr>().ok());
+            // 网卡或有效 IPv4 变化时推进代次，作废旧探测的重复证据。
+            if ipv4 != last_ipv4 {
+                generation = generation.wrapping_add(1);
+                last_ipv4 = ipv4;
+            }
+
+            let host_port = url::Url::parse(&server).ok().and_then(|url| {
+                let host = url.host_str()?.to_string();
+                let port = url.port_or_known_default().unwrap_or(80);
+                Some((host, port))
+            });
+            let reachable = match host_port {
+                Some((host, port)) => probe_portal(&host, port).await,
+                None => false,
+            };
+            let observation = NetworkObservation::new(in_campus_subnet(&cidrs, ipv4), reachable);
+            let next = detector.observe(observation, generation);
+            state.lock().await.set_network_state(next);
+            tokio::time::sleep(PROBE_INTERVAL).await;
+        }
+    });
 }
 
 /// 把一次手动刷新的结果翻译成 IPC 响应。

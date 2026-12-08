@@ -92,6 +92,8 @@ impl ReconnectCheckpoint {
             // 缺失证据的时间戳与代次一样是单调事实，回滚它会让一次失败重拨
             // 抹掉之前积累的有效性证据，因此只保留、不恢复。
             missing_since: _,
+            // 网络环境是外部观测事实，不属于一次连接事务。
+            network_state: _,
         } = c;
         Self {
             api: api.clone(),
@@ -221,7 +223,12 @@ impl Controller {
             && self
                 .missing_since
                 .is_some_and(|at| at.elapsed() >= MISSING_CONFIRM_DURATION);
+        // 网络环境保护：开关打开时只有确认在校园网才允许自动重拨。
+        // 关闭时完全跳过这条限制，保持旧版行为。
+        let network_allowed =
+            !self.settings.campus_network_detection || self.network_state.allows_auto_redial();
         if !self.auto_auth_allowed()
+            || !network_allowed
             || !missing_confirmed
             || self.attempts >= 3
             || self.selected.is_none()
