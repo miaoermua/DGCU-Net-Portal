@@ -113,12 +113,12 @@ impl PollJitter {
 
 /// Default for the campus network-detection toggle.
 ///
-/// Starts disabled so upgrading an existing install cannot silently change
-/// polling and re-dial behaviour while the campus CIDR list is still being
-/// verified in a real environment. Flipping this one helper opts every fresh
-/// and legacy config in later.
+/// Enabled by default: the bundled CIDR (`10.90.0.0/16`) has been verified
+/// against a live campus Wi-Fi connection, and the Unknown state is
+/// conservative (no auto-redial, normal polling), so a wrong classification
+/// degrades to the legacy behaviour rather than a wrong redial.
 fn default_campus_network_detection() -> bool {
-    false
+    true
 }
 
 /// Default campus subnets. Narrow on purpose: only the /16 holding the
@@ -360,13 +360,19 @@ mod tests {
         assert_eq!(Settings::default().run_mode, RunMode::Lightweight);
     }
     #[test]
-    fn legacy_settings_default_campus_detection_to_disabled() {
-        // An old config has neither field. The toggle must stay off so the
-        // upgrade cannot silently change polling / re-dial behaviour.
+    fn legacy_settings_default_campus_detection_to_enabled() {
+        // An old config has neither field. The feature ships enabled by
+        // default; its Unknown state is conservative enough that a wrong
+        // classification only suppresses auto-redial, never forces one.
         let settings: Settings =
             serde_json::from_str(r#"{"server":"http://example.test/lfradius/"}"#).unwrap();
-        assert!(!settings.campus_network_detection);
+        assert!(settings.campus_network_detection);
         assert_eq!(settings.campus_cidrs, default_campus_cidrs());
+        assert!(
+            default_campus_cidrs()
+                .iter()
+                .any(|cidr| cidr == "10.90.0.0/16")
+        );
     }
 
     #[test]

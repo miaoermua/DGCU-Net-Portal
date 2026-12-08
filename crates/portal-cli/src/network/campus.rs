@@ -16,20 +16,24 @@ use std::{net::Ipv4Addr, time::Duration};
 pub const PROBE_INTERVAL: Duration = Duration::from_secs(5);
 /// Backed-off check interval once we are confident we are off campus.
 pub const LOW_FREQUENCY_INTERVAL: Duration = Duration::from_secs(60);
-/// Per-connection timeout for the Portal reachability probe.
-pub const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+/// Per-connection timeout for the Portal reachability probe. Two seconds
+/// tolerates the 200-500ms jitter seen right after Wi-Fi association or DHCP
+/// renewal; the measured Portal connect is ~0.03s on a healthy link.
+pub const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Consecutive consistent observations required before switching state.
 pub const DEBOUNCE_COUNT: u8 = 3;
-/// Conservative default: only the /16 containing the bundled Portal address.
-/// The full RFC1918 range `172.16.0.0/12` is deliberately NOT assumed, because
-/// Docker, VPNs and other organisations reuse part of that space.
-pub const DEFAULT_CAMPUS_CIDRS: &[&str] = &["172.18.0.0/16"];
+/// Verified campus client subnets. The Portal address itself
+/// (`172.18.100.65`) lives in a routed server VLAN that client devices are
+/// never assigned addresses from, so the client segment measured on a real
+/// campus Wi-Fi connection (`10.90.0.0/16`) is what belongs here. Extra
+/// segments (wired LAN, other buildings) go into `campus_cidrs` in
+/// settings.json as they are confirmed, never guessed.
+pub const DEFAULT_CAMPUS_CIDRS: &[&str] = &["10.90.0.0/16"];
 
 /// Stable, debounced environment classification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NetworkState {
-    /// Confirmed on campus (subnet match with a reachable Portal, or a valid
-    /// route to the Portal from another subnet such as a VPN).
+    /// Confirmed on campus: known subnet match with a reachable Portal.
     Campus,
     /// Confirmed off campus: no known subnet match and Portal unreachable.
     OutOfNetwork,
@@ -71,12 +75,17 @@ impl NetworkObservation {
     /// | --- | --- | --- |
     /// | yes | yes | Campus |
     /// | yes | no | Unknown (Portal may be offline, not proof of leaving) |
-    /// | no | yes | Campus (valid route, e.g. VPN) |
+    /// | no | yes | Unknown (a VPN or an unknown routed path can also reach the Portal; auto-auth needs physical campus evidence) |
     /// | no | no | OutOfNetwork |
+    ///
+    /// The third row is deliberately conservative: TCP reachability alone does
+    /// not prove physical presence on campus, and auto-redial has real
+    /// side effects. Treat uncertain evidence as Unknown rather than Campus.
     pub fn state(self) -> NetworkState {
         match (self.in_campus_subnet, self.portal_reachable) {
-            (_, true) => NetworkState::Campus,
+            (true, true) => NetworkState::Campus,
             (true, false) => NetworkState::Unknown,
+            (false, true) => NetworkState::Unknown,
             (false, false) => NetworkState::OutOfNetwork,
         }
     }
@@ -254,9 +263,11 @@ mod tests {
             NetworkObservation::new(true, false).state(),
             NetworkState::Unknown
         );
+        // Reachable from an unknown subnet must not grant campus trust: a VPN
+        // or some other routed path could be providing the reachability.
         assert_eq!(
             NetworkObservation::new(false, true).state(),
-            NetworkState::Campus
+            NetworkState::Unknown
         );
         assert_eq!(
             NetworkObservation::new(false, false).state(),
