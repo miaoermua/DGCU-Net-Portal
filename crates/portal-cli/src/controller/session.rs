@@ -282,6 +282,7 @@ impl Controller {
         };
         if self.rows.iter().any(|row| row.radacctid == id) {
             self.missing = 0;
+            self.missing_since = None;
             self.status = "session_online".into();
             // 原会话回来了（或用户已重新绑定）：旧目标丢失的告警不能永久残留。
             // 但「疑似被挤下线」的重拨保护是策略，不是"这一轮列表里有没有它"
@@ -296,6 +297,9 @@ impl Controller {
         }
         if count {
             self.missing += 1;
+            // 第一次有效缺失开始计时。请求失败不会走到这里（Err 分支在调用方直接
+            // return），所以这个时间戳只由成功采集的在线列表推进。
+            self.missing_since.get_or_insert_with(Instant::now);
         }
         let kind = if self.local_ip_in(&self.rows) == Some(false)
             && self.rows.len() > 2
@@ -329,6 +333,7 @@ impl Controller {
         self.awaiting_session = None;
         self.logs.record(crate::logging::Event::SelectSession);
         self.missing = 0;
+        self.missing_since = None;
         // 用户显式选了一条，旧目标丢失的告警到此为止。
         self.loss = None;
         // 但「疑似被挤下线」期间的重拨保护不跟着解除：选择只换了管理目标，

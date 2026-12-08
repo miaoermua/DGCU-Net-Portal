@@ -56,6 +56,11 @@ pub struct Snapshot {
 /// 周期都不会被误判成停滞，而真正停摆的采集链路最迟半分钟就能被界面看出来。
 const COLLECT_STALL: Duration = Duration::from_secs(30);
 
+/// 连续有效缺失证据的最短持续时间。与 `missing >= 3` 的次数门槛同时满足
+/// 才允许掉线重拨；时间门槛防止快速采集下的两次缺失过早触发，次数门槛
+/// 防止单次采集后仅凭时间流逝就断言会话消失。
+pub(super) const MISSING_CONFIRM_DURATION: Duration = Duration::from_secs(12);
+
 /// 采集心跳：`Controller` 写，daemon 的 `Status` 路径读。
 ///
 /// 用 `std::sync::Mutex` 而不是控制器那把异步锁：临界区只有一次 `Instant` 读写
@@ -137,6 +142,9 @@ pub struct Controller {
     status: String,
     message: String,
     missing: u32,
+    /// 第一次有效观察到目标会话缺失的时刻。只在成功采集的在线列表里
+    /// 发现会话消失时设置；请求失败不推进它，会话恢复或连接释放时清零。
+    pub(super) missing_since: Option<Instant>,
     /// 会话掉线重拨的连续失败次数；成功绑定会话或显式释放后归零。
     attempts: u32,
     /// 网络层恢复的独立退避计数；与 `attempts`（会话掉线重拨）互不干扰。
@@ -205,6 +213,7 @@ impl Controller {
             status: "idle".into(),
             message: "输入账号后上线，或登录后台或重新绑定会话来查询会话".into(),
             missing: 0,
+            missing_since: None,
             attempts: 0,
             network_attempts: 0,
             last_attempt: None,
@@ -245,6 +254,7 @@ impl Controller {
         self.bump_connection();
         self.paused = true;
         self.missing = 0;
+        self.missing_since = None;
         self.attempts = 0;
         self.awaiting_session = None;
     }
