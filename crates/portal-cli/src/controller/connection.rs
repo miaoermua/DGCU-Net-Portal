@@ -99,6 +99,7 @@ impl Controller {
             self.selected = Some(id);
             self.awaiting_session = None;
             self.missing = 0;
+            self.missing_since = None;
             self.status = "session_online".into();
             self.message = "已恢复本机对应的在线会话".into();
             // 自动重拨走的也是 connect，但不会先 `clear()`；这里是成功恢复
@@ -206,6 +207,7 @@ impl Controller {
             self.selected = Some(id);
             self.awaiting_session = None;
             self.missing = 0;
+            self.missing_since = None;
         }
         // Retain the pre-login baseline until accounting reports the new session.
         // 认证前的基线查询失败（baseline 为 None）时没有可靠的"旧会话集合"：
