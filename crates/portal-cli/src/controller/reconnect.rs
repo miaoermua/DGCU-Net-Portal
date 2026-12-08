@@ -4,7 +4,7 @@
 //! 因网络/网卡失败后的自愈；两条路径共用 `ReconnectCheckpoint` 与
 //! `retryable_connection_error` 的错误分类。
 use super::session::{CollectResult, CollectTicket};
-use super::{Controller, SessionLoss};
+use super::{Controller, MISSING_CONFIRM_DURATION, SessionLoss};
 use crate::{
     AccountInfo, AppError, Credential, OnlineSession, PortalClient,
     cmcc::Phase,
@@ -89,6 +89,11 @@ impl ReconnectCheckpoint {
             applied_collect: _,
             bound_network,
             resolve_network: _,
+            // 缺失证据的时间戳与代次一样是单调事实，回滚它会让一次失败重拨
+            // 抹掉之前积累的有效性证据，因此只保留、不恢复。
+            missing_since: _,
+            // 网络环境是外部观测事实，不属于一次连接事务。
+            network_state: _,
         } = c;
         Self {
             api: api.clone(),
@@ -211,8 +216,20 @@ impl Controller {
                 return;
             }
         }
+        // 掉线双门槛：保留原有的连续 3 次有效缺失，再要求首次缺失证据持续
+        // 满 12 秒。请求失败不推进 missing_since，所以网络故障不会靠时间流逝
+        // 凑够门槛；快速采集下两次过快的缺失也不会提前触发重拨。
+        let missing_confirmed = self.missing >= 3
+            && self
+                .missing_since
+                .is_some_and(|at| at.elapsed() >= MISSING_CONFIRM_DURATION);
+        // 网络环境保护：开关打开时只有确认在校园网才允许自动重拨。
+        // 关闭时完全跳过这条限制，保持旧版行为。
+        let network_allowed =
+            !self.settings.campus_network_detection || self.network_state.allows_auto_redial();
         if !self.auto_auth_allowed()
-            || self.missing < 3
+            || !network_allowed
+            || !missing_confirmed
             || self.attempts >= 3
             || self.selected.is_none()
         {

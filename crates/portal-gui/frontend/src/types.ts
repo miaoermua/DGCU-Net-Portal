@@ -6,6 +6,8 @@ export interface Settings {
   paip: string
   basip: string
   probe_enabled: boolean
+  campus_network_detection: boolean
+  campus_cidrs: string[]
   refresh_policy: 'one_minute' | 'disabled'
   poll_jitter: 'low' | 'medium' | 'high' | 'disabled'
   traffic_enabled: boolean

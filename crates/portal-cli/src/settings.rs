@@ -111,12 +111,40 @@ impl PollJitter {
     }
 }
 
+/// Default for the campus network-detection toggle.
+///
+/// Enabled by default: the bundled CIDR (`10.90.0.0/16`) has been verified
+/// against a live campus Wi-Fi connection, and the Unknown state is
+/// conservative (no auto-redial, normal polling), so a wrong classification
+/// degrades to the legacy behaviour rather than a wrong redial.
+fn default_campus_network_detection() -> bool {
+    true
+}
+
+/// Default campus subnets. Narrow on purpose: only the /16 holding the
+/// bundled Portal address, never the whole RFC1918 `172.16.0.0/12` range.
+fn default_campus_cidrs() -> Vec<String> {
+    crate::network::campus::DEFAULT_CAMPUS_CIDRS
+        .iter()
+        .map(|value| (*value).to_string())
+        .collect()
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub server: String,
     pub auth_url: String,
     pub probe_url: String,
+    /// Master switch for network-environment detection, low-frequency
+    /// probing and off-campus re-dial protection. When false the client runs
+    /// with the legacy fixed-cadence behaviour.
+    #[serde(default = "default_campus_network_detection")]
+    pub campus_network_detection: bool,
+    /// Campus IPv4 subnets in CIDR notation. Invalid entries are ignored by
+    /// the detector rather than failing the whole environment check.
+    #[serde(default = "default_campus_cidrs")]
+    pub campus_cidrs: Vec<String>,
     #[serde(default = "default_paip")]
     pub paip: String,
     pub basip: String,
@@ -144,6 +172,8 @@ impl Default for Settings {
             server: DEFAULT_SERVER.into(),
             auth_url: format!("{DEFAULT_SERVER}web/admin/login"),
             probe_url: "http://captive.apple.com/hotspot-detect.html".into(),
+            campus_network_detection: default_campus_network_detection(),
+            campus_cidrs: default_campus_cidrs(),
             paip: default_paip(),
             basip: String::new(),
             probe_enabled: true,
@@ -329,6 +359,37 @@ mod tests {
     fn fresh_settings_default_to_lightweight() {
         assert_eq!(Settings::default().run_mode, RunMode::Lightweight);
     }
+    #[test]
+    fn legacy_settings_default_campus_detection_to_enabled() {
+        // An old config has neither field. The feature ships enabled by
+        // default; its Unknown state is conservative enough that a wrong
+        // classification only suppresses auto-redial, never forces one.
+        let settings: Settings =
+            serde_json::from_str(r#"{"server":"http://example.test/lfradius/"}"#).unwrap();
+        assert!(settings.campus_network_detection);
+        assert_eq!(settings.campus_cidrs, default_campus_cidrs());
+        assert!(
+            default_campus_cidrs()
+                .iter()
+                .any(|cidr| cidr == "10.90.0.0/16")
+        );
+    }
+
+    #[test]
+    fn campus_detection_roundtrips_both_ways() {
+        for enabled in [true, false] {
+            let settings = Settings {
+                campus_network_detection: enabled,
+                campus_cidrs: vec!["10.0.0.0/8".into(), "172.18.0.0/16".into()],
+                ..Default::default()
+            };
+            let decoded: Settings =
+                serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+            assert_eq!(decoded.campus_network_detection, enabled);
+            assert_eq!(decoded.campus_cidrs, settings.campus_cidrs);
+        }
+    }
+
     #[test]
     fn changing_display_preferences_does_not_change_authentication_options() {
         let mut settings = Settings {

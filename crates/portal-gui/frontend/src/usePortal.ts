@@ -1,7 +1,7 @@
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import type { AccountInfo, DesktopBridge, Diagnostic, InterfaceInfo, LogEntry, Rate, RefreshReport, Session, Settings, Snapshot, UiPreferences, Unlisten, UpdateInfo, UpdatePhase } from './types'
 
-export const defaultSettings = (): Settings => ({ server: 'http://172.18.100.65/lfradius/', auth_url: 'http://172.18.100.65/lfradius/web/admin/login', probe_url: 'http://captive.apple.com/hotspot-detect.html', paip: '172.18.100.65', basip: '', probe_enabled: true, refresh_policy: 'one_minute', poll_jitter: 'low', traffic_enabled: false, credential_store: 'system', interface_name: '', bypass_proxy: true, username: '', reconnect_mode: 'disabled', run_mode: 'lightweight', service_enabled: false, show_sessions: false, log_enabled: false, theme_mode: 'system' })
+export const defaultSettings = (): Settings => ({ server: 'http://172.18.100.65/lfradius/', auth_url: 'http://172.18.100.65/lfradius/web/admin/login', probe_url: 'http://captive.apple.com/hotspot-detect.html', paip: '172.18.100.65', basip: '', probe_enabled: true, campus_network_detection: true, campus_cidrs: ['10.90.0.0/16'], refresh_policy: 'one_minute', poll_jitter: 'low', traffic_enabled: false, credential_store: 'system', interface_name: '', bypass_proxy: true, username: '', reconnect_mode: 'disabled', run_mode: 'lightweight', service_enabled: false, show_sessions: false, log_enabled: false, theme_mode: 'system' })
 export const emptySnapshot = (): Snapshot => ({ sessions: [], rates: {}, selected_id: null, authenticated: false, one_session: true, background_paused: true, status: 'idle', message: '填写账号后连接校园网', account: null, collect_age_ms: null, collector_stalled: false })
 export function normalizeSettings(value: Settings): Settings {
   const next = { ...value }
@@ -51,7 +51,7 @@ export function createPortalState(bridge?: DesktopBridge) {
   let lastRate: { id: string; rate: Rate } | null = null
   const selected = computed(() => snapshot.value.sessions.find(row => row.radacctid === snapshot.value.selected_id))
   const hasUnsavedConnectionSettings = computed(() => {
-    const keys: (keyof Settings)[] = ['server', 'auth_url', 'probe_url', 'paip', 'basip', 'probe_enabled', 'refresh_policy', 'poll_jitter', 'traffic_enabled', 'credential_store', 'interface_name', 'bypass_proxy', 'reconnect_mode', 'run_mode', 'service_enabled']
+    const keys: (keyof Settings)[] = ['server', 'auth_url', 'probe_url', 'paip', 'basip', 'probe_enabled', 'campus_network_detection', 'refresh_policy', 'poll_jitter', 'traffic_enabled', 'credential_store', 'interface_name', 'bypass_proxy', 'reconnect_mode', 'run_mode', 'service_enabled']
     const value=normalizeSettings(draft)
     return keys.some(key=>value[key]!==saved.value[key])
   })

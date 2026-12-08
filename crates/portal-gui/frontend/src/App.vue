@@ -156,7 +156,7 @@ const themeIndex = computed({ get: () => ({ system: 0, light: 1, dark: 2 }[saved
 const navIcons = [Link, SettingsIcon, Info]
 const settingsNoticeShown = ref(false)
 let settingsApplyTimer: ReturnType<typeof setTimeout> | undefined
-const watchedSettings = computed(() => [draft.server, draft.auth_url, draft.probe_url, draft.paip, draft.basip, draft.probe_enabled, draft.refresh_policy, draft.poll_jitter, draft.traffic_enabled, draft.credential_store, draft.interface_name, draft.bypass_proxy, draft.reconnect_mode, draft.run_mode, draft.service_enabled].join('|'))
+const watchedSettings = computed(() => [draft.server, draft.auth_url, draft.probe_url, draft.paip, draft.basip, draft.probe_enabled, draft.campus_network_detection, draft.refresh_policy, draft.poll_jitter, draft.traffic_enabled, draft.credential_store, draft.interface_name, draft.bypass_proxy, draft.reconnect_mode, draft.run_mode, draft.service_enabled].join('|'))
 const advancedSettingsDirty = computed(() => [draft.server, draft.auth_url, draft.probe_url, draft.paip, draft.basip].some((value, index) => value !== [saved.value.server, saved.value.auth_url, saved.value.probe_url, saved.value.paip, saved.value.basip][index]))
 watch(watchedSettings, () => {
   if (!ready.value || busy.value || preferencesBusy.value || !hasUnsavedConnectionSettings.value) return
@@ -267,6 +267,7 @@ function updateAction() { return updatePhase.value === 'error' ? checkUpdate(tru
           <div class="interface-picker"><div class="interface-picker-heading"><span>使用所选网卡的 IPv4 和 MAC 生成 Portal 参数</span><MiuixButton :disabled="!ready || preferencesBusy || demo" @click="refreshInterfaces">刷新</MiuixButton></div><MiuixDropdownPreference v-model="interfaceIndex" title="认证网卡" :summary="interfaceSummary" :items="interfaceItems" :disabled="settingsLocked" /></div>
           <MiuixSwitchPreference v-model="draft.bypass_proxy" title="绕过程序代理" summary="直连认证服务器；TUN / VPN 路由仍由系统决定" :disabled="settingsLocked" />
           <MiuixSwitchPreference v-model="draft.probe_enabled" title="认证失败后自动探测" summary="默认先按 DGCU-Net-Portal 模板提交，模板失败后再探测公共 HTTP 地址" :disabled="settingsLocked" />
+          <MiuixSwitchPreference v-model="draft.campus_network_detection" title="网络环境识别" summary="识别校园网/校外，离开校园网后降频至 60 秒并禁止自动重拨；关闭后恢复旧版行为" :disabled="settingsLocked" />
           <MiuixDropdownPreference v-model="reconnectIndex" title="掉线重拨" summary="每 5 秒检测一次；连续 3 次检测不到会话后按所选模式重连，失败按 30 秒起退避" :items="reconnectItems" :disabled="settingsLocked" />
           <MiuixDropdownPreference v-model="jitterIndex" title="轮询频率抖动" summary="分别给 5 秒掉线检测和 1 分钟后台刷新增加时间抖动，可降低风控特征" :items="jitterItems" :disabled="settingsLocked" />
         </MiuixCard>

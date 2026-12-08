@@ -1,6 +1,32 @@
 use super::reconnect::ReconnectCheckpoint;
 use super::*;
+use crate::network::campus::NetworkState;
 use crate::tests::{Mock, row, session_json, session_json_counters};
+use std::time::Instant;
+
+/// 让构造出来的缺失证据刚好满足 12 秒时间门槛。
+fn confirmed_missing_since() -> Option<Instant> {
+    Some(Instant::now() - MISSING_CONFIRM_DURATION)
+}
+
+#[test]
+fn collect_interval_only_backs_off_when_confirmed_off_campus() {
+    use crate::network::campus::{LOW_FREQUENCY_INTERVAL, NetworkState};
+
+    let mut c = Controller::default();
+    // 默认开关已打开，但初始 Unknown 状态保持 5 秒，避免启动期间停摆。
+    assert_eq!(c.collect_interval(), std::time::Duration::from_secs(5));
+    // 开关关闭：即使状态是 OutOfNetwork 也维持旧周期。
+    c.network_state = NetworkState::OutOfNetwork;
+    c.settings.campus_network_detection = false;
+    assert_eq!(c.collect_interval(), std::time::Duration::from_secs(5));
+    // 开关打开且确认离校：降到 60 秒。
+    c.settings.campus_network_detection = true;
+    assert_eq!(c.collect_interval(), LOW_FREQUENCY_INTERVAL);
+    // Unknown 保持原周期，避免网络切换瞬间停掉采集。
+    c.network_state = NetworkState::Unknown;
+    assert_eq!(c.collect_interval(), std::time::Duration::from_secs(5));
+}
 
 #[test]
 fn binds_unique_session_after_accounting_delay() {
@@ -264,6 +290,7 @@ async fn memory_redial_fires_after_three_missing_checks() {
         api: Some(api),
         credential: Some(Credential::new("test-user".into(), "test-password".into())),
         selected: Some("gone".into()),
+        network_state: NetworkState::Campus,
         paused: false,
         ..Default::default()
     };
@@ -273,6 +300,8 @@ async fn memory_redial_fires_after_three_missing_checks() {
     assert_eq!(c.missing, 2);
     assert_eq!(c.attempts, 0, "未到三次缺失不应重拨");
     assert!(c.credential.is_some());
+    // 模拟三次采集跨越 12 秒：真实场景下首次缺失到现在已过门槛。
+    c.missing_since = confirmed_missing_since();
     c.redial_tick(|_| {}).await;
     assert_eq!(c.attempts, 1);
     assert!(
@@ -288,6 +317,71 @@ async fn memory_redial_fires_after_three_missing_checks() {
     c.redial_tick(|_| {}).await;
     assert_eq!(c.attempts, 1, "退避窗口内不应重复拨号");
 }
+/// 开关打开时，确认非校园网/未知网络禁止自动重拨；开关关闭时不受限制。
+#[tokio::test]
+async fn auto_redial_respects_network_environment() {
+    use crate::network::campus::NetworkState;
+
+    for state in [NetworkState::OutOfNetwork, NetworkState::Unknown] {
+        let mock = crate::tests::Mock::new("direct");
+        let settings = Settings {
+            server: mock.base.clone(),
+            credential_store: CredentialStore::Memory,
+            reconnect_mode: ReconnectMode::NewSession,
+            campus_network_detection: true,
+            ..Default::default()
+        };
+        let api = PortalClient::new(&settings.server).unwrap();
+        api.login("test-user", "test-password").await.unwrap();
+        let mut c = Controller {
+            settings,
+            api: Some(api),
+            credential: Some(Credential::new("test-user".into(), "test-password".into())),
+            selected: Some("gone".into()),
+            missing: 3,
+            missing_since: confirmed_missing_since(),
+            network_state: state,
+            paused: false,
+            bound_network: Some(context("127.0.0.1")),
+            ..Default::default()
+        };
+        c.resolve_network = Arc::new(|_| Ok(Some(context("127.0.0.1"))));
+        c.redial_tick(|_| {}).await;
+        assert_eq!(c.attempts, 0, "{state:?} 不该自动重拨");
+        assert!(c.credential.is_some(), "{state:?} 不该消费凭据");
+    }
+}
+
+/// 三次有效缺失但时间不足 12 秒时不得重拨：防止快速采集下的过早判定。
+#[tokio::test]
+async fn redial_waits_for_missing_duration_threshold() {
+    let mock = crate::tests::Mock::new("direct");
+    let settings = Settings {
+        server: mock.base.clone(),
+        credential_store: CredentialStore::Memory,
+        reconnect_mode: ReconnectMode::NewSession,
+        ..Default::default()
+    };
+    let api = PortalClient::new(&settings.server).unwrap();
+    api.login("test-user", "test-password").await.unwrap();
+    let mut c = Controller {
+        settings,
+        api: Some(api),
+        credential: Some(Credential::new("test-user".into(), "test-password".into())),
+        selected: Some("gone".into()),
+        missing: 3,
+        missing_since: Some(Instant::now()),
+        network_state: NetworkState::Campus,
+        paused: false,
+        bound_network: Some(context("127.0.0.1")),
+        ..Default::default()
+    };
+    c.resolve_network = Arc::new(|_| Ok(Some(context("127.0.0.1"))));
+    c.redial_tick(|_| {}).await;
+    assert_eq!(c.attempts, 0, "缺失时间不足 12 秒不该重拨");
+    assert!(c.credential.is_some(), "凭据不能被过早消费");
+}
+
 /// 认证被拒后暂停自动重拨：不再自动尝试，但凭据留着手动重试。
 #[tokio::test]
 async fn rejected_redial_pauses_and_keeps_credential() {
@@ -305,6 +399,8 @@ async fn rejected_redial_pauses_and_keeps_credential() {
         api: Some(api),
         credential: Some(Credential::new("test-user".into(), "test-password".into())),
         selected: Some("gone".into()),
+        missing_since: confirmed_missing_since(),
+        network_state: NetworkState::Campus,
         paused: false,
         ..Default::default()
     };
@@ -780,6 +876,8 @@ async fn unbound_controller_never_redials() {
         credential: Some(Credential::new("test-user".into(), "test-password".into())),
         selected: None,
         missing: 3,
+        missing_since: confirmed_missing_since(),
+        network_state: NetworkState::Campus,
         paused: false,
         bound_network: Some(context("127.0.0.1")),
         ..Default::default()
@@ -1734,6 +1832,8 @@ async fn redial_tick_rolls_back_a_failed_redial_after_local_clear() {
         account: Some(account("旧套餐")),
         selected: Some("mine".into()),
         missing: 2,
+        missing_since: confirmed_missing_since(),
+        network_state: NetworkState::Campus,
         paused: false,
         bound_network: Some(context("192.0.2.1")),
         current_network: Some(context("192.0.2.1")),
@@ -1795,6 +1895,8 @@ async fn redial_tick_treats_interface_failure_as_retryable() {
         account: Some(account("旧套餐")),
         selected: Some("mine".into()),
         missing: 2,
+        missing_since: confirmed_missing_since(),
+        network_state: NetworkState::Campus,
         paused: false,
         bound_network: Some(context("192.0.2.1")),
         current_network: Some(context("192.0.2.1")),
@@ -1854,6 +1956,8 @@ async fn successful_redial_resets_attempts_for_the_next_drop() {
         credential: Some(Credential::new("test-user".into(), "test-password".into())),
         selected: Some("gone".into()),
         missing: 3,
+        missing_since: confirmed_missing_since(),
+        network_state: NetworkState::Campus,
         paused: false,
         bound_network: Some(context("127.0.0.1")),
         current_network: Some(context("127.0.0.1")),
@@ -1865,6 +1969,8 @@ async fn successful_redial_resets_attempts_for_the_next_drop() {
     for round in 1..=3 {
         c.selected = Some("gone".into());
         c.missing = 3;
+        c.missing_since = confirmed_missing_since();
+        c.network_state = NetworkState::Campus;
         c.last_attempt = None;
         c.redial_tick(|_| {}).await;
         assert_eq!(
@@ -1881,6 +1987,8 @@ async fn successful_redial_resets_attempts_for_the_next_drop() {
     c.settings.server = "http://127.0.0.1:9/lfradius/".into();
     c.selected = Some("gone".into());
     c.missing = 3;
+    c.missing_since = confirmed_missing_since();
+    c.network_state = NetworkState::Campus;
     c.last_attempt = None;
     c.redial_tick(|_| {}).await;
     assert_eq!(c.attempts, 0, "瞬时失败同样归零");

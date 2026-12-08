@@ -56,6 +56,11 @@ pub struct Snapshot {
 /// 周期都不会被误判成停滞，而真正停摆的采集链路最迟半分钟就能被界面看出来。
 const COLLECT_STALL: Duration = Duration::from_secs(30);
 
+/// 连续有效缺失证据的最短持续时间。与 `missing >= 3` 的次数门槛同时满足
+/// 才允许掉线重拨；时间门槛防止快速采集下的两次缺失过早触发，次数门槛
+/// 防止单次采集后仅凭时间流逝就断言会话消失。
+pub(super) const MISSING_CONFIRM_DURATION: Duration = Duration::from_secs(12);
+
 /// 采集心跳：`Controller` 写，daemon 的 `Status` 路径读。
 ///
 /// 用 `std::sync::Mutex` 而不是控制器那把异步锁：临界区只有一次 `Instant` 读写
@@ -137,6 +142,12 @@ pub struct Controller {
     status: String,
     message: String,
     missing: u32,
+    /// 第一次有效观察到目标会话缺失的时刻。只在成功采集的在线列表里
+    /// 发现会话消失时设置；请求失败不推进它，会话恢复或连接释放时清零。
+    pub(super) missing_since: Option<Instant>,
+    /// 去抖后的校园网环境状态。默认 Unknown：探测任务未启动或开关关闭时
+    /// 不会假装已经确认校园网。
+    pub(super) network_state: network::campus::NetworkState,
     /// 会话掉线重拨的连续失败次数；成功绑定会话或显式释放后归零。
     attempts: u32,
     /// 网络层恢复的独立退避计数；与 `attempts`（会话掉线重拨）互不干扰。
@@ -205,6 +216,8 @@ impl Controller {
             status: "idle".into(),
             message: "输入账号后上线，或登录后台或重新绑定会话来查询会话".into(),
             missing: 0,
+            missing_since: None,
+            network_state: network::campus::NetworkState::Unknown,
             attempts: 0,
             network_attempts: 0,
             last_attempt: None,
@@ -245,6 +258,7 @@ impl Controller {
         self.bump_connection();
         self.paused = true;
         self.missing = 0;
+        self.missing_since = None;
         self.attempts = 0;
         self.awaiting_session = None;
     }
@@ -269,6 +283,25 @@ impl Controller {
         self.status = "idle".into();
         self.message = "已清除本地会话；这不代表远端已经下线".into();
     }
+    /// 常规采集周期。开关关闭或环境未确认离校时维持原有的 5 秒节奏；
+    /// 只有确认 `OutOfNetwork` 才降到 60 秒，`Unknown` 保持原周期避免
+    /// 网络切换瞬间把采集停掉。
+    pub(crate) fn collect_interval(&self) -> Duration {
+        use network::campus::{LOW_FREQUENCY_INTERVAL, NetworkState};
+        if self.settings.campus_network_detection
+            && self.network_state == NetworkState::OutOfNetwork
+        {
+            LOW_FREQUENCY_INTERVAL
+        } else {
+            Duration::from_secs(5)
+        }
+    }
+
+    /// 更新去抖后的网络环境状态。只有探测任务在开关打开时调用。
+    pub(crate) fn set_network_state(&mut self, state: network::campus::NetworkState) {
+        self.network_state = state;
+    }
+
     /// 会话消失或连接失败时，Memory 模式是否该立刻丢弃本地登录态。
     ///
     /// 只有"重连也关着"时这份进程内凭据才没有后续用途；开启重连后它必须
