@@ -14,13 +14,13 @@
   "dependencies": {
     "miuix-vue": "0.1.1",
     "motion-v": "^2.13.0",
-    "vue": "^3.5.46"
+    "vue": "^3.5.47"
   },
   "devDependencies": {
-    "@vitejs/plugin-vue": "^6.0.11",
+    "@vitejs/plugin-vue": "^6.1.1",
     "typescript": "~6.0.3",
-    "vite": "^8.3.8",
-    "vitest": "^5.1.1",
-    "vue-tsc": "^3.3.14"
+    "vite": "^8.4.1",
+    "vitest": "^5.1.2",
+    "vue-tsc": "^3.4.0"
   }
 }
