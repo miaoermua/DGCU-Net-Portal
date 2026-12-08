@@ -3,6 +3,7 @@
 //! This module reads only the interface selected by the user (or the best
 //! active non-loopback interface when no selection has been saved). It does
 //! not collect traffic counters, routes, or data from other interfaces.
+pub mod campus;
 use network_interface::{Addr, NetworkInterface, NetworkInterfaceConfig};
 use serde::Serialize;
 use std::net::Ipv4Addr;
