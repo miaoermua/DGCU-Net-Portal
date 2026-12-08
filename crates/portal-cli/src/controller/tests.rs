@@ -1,5 +1,6 @@
 use super::reconnect::ReconnectCheckpoint;
 use super::*;
+use crate::network::campus::NetworkState;
 use crate::tests::{Mock, row, session_json, session_json_counters};
 use std::time::Instant;
 
@@ -13,9 +14,11 @@ fn collect_interval_only_backs_off_when_confirmed_off_campus() {
     use crate::network::campus::{LOW_FREQUENCY_INTERVAL, NetworkState};
 
     let mut c = Controller::default();
+    // 默认开关已打开，但初始 Unknown 状态保持 5 秒，避免启动期间停摆。
     assert_eq!(c.collect_interval(), std::time::Duration::from_secs(5));
     // 开关关闭：即使状态是 OutOfNetwork 也维持旧周期。
     c.network_state = NetworkState::OutOfNetwork;
+    c.settings.campus_network_detection = false;
     assert_eq!(c.collect_interval(), std::time::Duration::from_secs(5));
     // 开关打开且确认离校：降到 60 秒。
     c.settings.campus_network_detection = true;
@@ -287,6 +290,7 @@ async fn memory_redial_fires_after_three_missing_checks() {
         api: Some(api),
         credential: Some(Credential::new("test-user".into(), "test-password".into())),
         selected: Some("gone".into()),
+        network_state: NetworkState::Campus,
         paused: false,
         ..Default::default()
     };
@@ -367,6 +371,7 @@ async fn redial_waits_for_missing_duration_threshold() {
         selected: Some("gone".into()),
         missing: 3,
         missing_since: Some(Instant::now()),
+        network_state: NetworkState::Campus,
         paused: false,
         bound_network: Some(context("127.0.0.1")),
         ..Default::default()
@@ -395,6 +400,7 @@ async fn rejected_redial_pauses_and_keeps_credential() {
         credential: Some(Credential::new("test-user".into(), "test-password".into())),
         selected: Some("gone".into()),
         missing_since: confirmed_missing_since(),
+        network_state: NetworkState::Campus,
         paused: false,
         ..Default::default()
     };
@@ -871,6 +877,7 @@ async fn unbound_controller_never_redials() {
         selected: None,
         missing: 3,
         missing_since: confirmed_missing_since(),
+        network_state: NetworkState::Campus,
         paused: false,
         bound_network: Some(context("127.0.0.1")),
         ..Default::default()
@@ -1826,6 +1833,7 @@ async fn redial_tick_rolls_back_a_failed_redial_after_local_clear() {
         selected: Some("mine".into()),
         missing: 2,
         missing_since: confirmed_missing_since(),
+        network_state: NetworkState::Campus,
         paused: false,
         bound_network: Some(context("192.0.2.1")),
         current_network: Some(context("192.0.2.1")),
@@ -1888,6 +1896,7 @@ async fn redial_tick_treats_interface_failure_as_retryable() {
         selected: Some("mine".into()),
         missing: 2,
         missing_since: confirmed_missing_since(),
+        network_state: NetworkState::Campus,
         paused: false,
         bound_network: Some(context("192.0.2.1")),
         current_network: Some(context("192.0.2.1")),
@@ -1948,6 +1957,7 @@ async fn successful_redial_resets_attempts_for_the_next_drop() {
         selected: Some("gone".into()),
         missing: 3,
         missing_since: confirmed_missing_since(),
+        network_state: NetworkState::Campus,
         paused: false,
         bound_network: Some(context("127.0.0.1")),
         current_network: Some(context("127.0.0.1")),
@@ -1960,6 +1970,7 @@ async fn successful_redial_resets_attempts_for_the_next_drop() {
         c.selected = Some("gone".into());
         c.missing = 3;
         c.missing_since = confirmed_missing_since();
+        c.network_state = NetworkState::Campus;
         c.last_attempt = None;
         c.redial_tick(|_| {}).await;
         assert_eq!(
@@ -1977,6 +1988,7 @@ async fn successful_redial_resets_attempts_for_the_next_drop() {
     c.selected = Some("gone".into());
     c.missing = 3;
     c.missing_since = confirmed_missing_since();
+    c.network_state = NetworkState::Campus;
     c.last_attempt = None;
     c.redial_tick(|_| {}).await;
     assert_eq!(c.attempts, 0, "瞬时失败同样归零");
