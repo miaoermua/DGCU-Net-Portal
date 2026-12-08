@@ -144,6 +144,10 @@ jobs:
     env:
       APPIMAGE_EXTRACT_AND_RUN: '1'
       NO_STRIP: 'true'
+      # CLI 2.12.5 是 v0.5.18 验证过能产出带 WebKitGTK 的完整 AppImage 的版本。
+      # 2.13.0 起 bundler 改了 AppImage 工具目录布局，^2 会漂到它并产出
+      # 只有 18 MB 的 linuxdeploy 工具 AppImage。
+      TAURI_CLI_VERSION: '2.12.5'
     steps:
       - uses: actions/checkout@v7
       - name: 安装 Tauri 系统依赖
@@ -170,7 +174,7 @@ jobs:
           --arch ${{ matrix.arch }} --output target/packages
       - name: 打包 AppImage
         run: |
-          npm install --global @tauri-apps/cli@^2
+          npm install --global "@tauri-apps/cli@${TAURI_CLI_VERSION}"
           version=$(jq -r .version crates/portal-gui/tauri.conf.json)
           # AppImage 只由 tauri bundler 决定内容，而它默认只带 GUI 主程序。
           # daemon 必须在 tauri.appimage.conf.json 里声明成 externalBin，否则
@@ -186,13 +190,37 @@ jobs:
           install -m 0755 target/release/portal-cli \
             "crates/portal-gui/binaries/portal-cli-${triple}"
           (cd crates/portal-gui && tauri build --config tauri.appimage.conf.json)
-          src=$(find target/release/bundle/appimage -name '*.AppImage' | head -n 1)
-          test -n "$src"
-          # 打完直接检查 AppDir：daemon 没进包时在这里失败，而不是等用户装上才发现。
-          appdir=$(find target/release/bundle/appimage -maxdepth 1 -name '*.AppDir' | head -n 1)
-          test -n "$appdir"
+          # 只认 bundler 自己产出、带版本号的 AppImage。linuxdeploy 等工具
+          # 也放在 bundle/appimage 附近，绝不能拿 find 的第一个 .AppImage 顶上。
+          src=$(find target/release/bundle/appimage -maxdepth 1 \
+            -name "*_${version}_*.AppImage" -print -quit)
+          test -n "$src" || {
+            echo "未找到 tauri bundler 产出的应用 AppImage" >&2
+            exit 1
+          }
+          # 打完直接检查 AppDir：daemon、GUI 主程序和 WebKitGTK 运行时缺一个都不发。
+          appdir=$(find target/release/bundle/appimage -maxdepth 1 -name '*.AppDir' -print -quit)
+          test -n "$appdir" || {
+            echo "未找到 AppDir" >&2
+            exit 1
+          }
           test -x "$appdir/usr/bin/portal-cli" || {
             echo "AppImage 内缺少 usr/bin/portal-cli（externalBin 未生效）" >&2
+            exit 1
+          }
+          test -x "$appdir/usr/bin/portal-gui" || {
+            echo "AppImage 内缺少 usr/bin/portal-gui（抓错 AppImage）" >&2
+            exit 1
+          }
+          test -n "$(find "$appdir/usr/lib" "$appdir/usr/lib64" -name 'libwebkit2gtk-4.1.so*' -print -quit)" || {
+            echo "AppImage 内缺少 WebKitGTK 运行时（浏览器内核未打进包）" >&2
+            exit 1
+          }
+          # 完整包在 70 MB 以上；18 MB 级别都是 linuxdeploy 工具或漏依赖的坏包。
+          min_bytes=$((60 * 1024 * 1024))
+          actual_bytes=$(stat -c %s "$src")
+          test "$actual_bytes" -ge "$min_bytes" || {
+            echo "AppImage 体积异常：${actual_bytes} 字节 < ${min_bytes} 字节" >&2
             exit 1
           }
           name="DGCU-Net-Portal-${version}-linux-${{ matrix.arch }}.AppImage"
