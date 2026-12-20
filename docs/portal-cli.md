@@ -113,7 +113,7 @@ tr '\000' '\n' < /proc/$(pidof portal-cli)/environ | grep ^HOME
 | `refresh_policy` | 可选，流量结算周期，`one_minute`（默认）/ `disabled` |
 | `poll_jitter` | 可选，轮询抖动，`low`（默认 ±5%）/ `medium` / `high` / `disabled` |
 
-`paip`、`basip`、`server` 不要写：daemon 会自动注入适配 DGCU 的默认值（`paip` 默认 `172.18.100.65`，取自 `crates/portal-cli/src/cmcc.rs:11`；`basip` 留空时沿用认证表单返回值），手写配置里出现它们只会造成以后升级时的干扰。只有换学校、Portal 地址确实不同（比如校园网关是另一个 IP）时才需要显式覆盖，取值含义见[开发者文档](./developer-guide.md#cli-命令)。
+`paip`、`basip`、`server` 不要写：daemon 会自动注入适配 DGCU 的默认值（`paip` 默认实际 Portal 网关 `172.18.100.61`，取自 `crates/portal-cli/src/cmcc.rs:11`；自助后台与 `server` / `auth_url` 仍在 `172.18.100.65`；`basip` 留空时沿用认证表单返回值），手写配置里出现它们只会造成以后升级时的干扰。旧配置里若 `paip` 正好是历史默认值 `172.18.100.65`，加载时会自动迁移到 `.61`，其他自定义值不受影响。只有换学校、Portal 地址确实不同（比如校园网关是另一个 IP）时才需要显式覆盖，取值含义见[开发者文档](./developer-guide.md#cli-命令)。
 
 `theme_mode`、`show_sessions`、`log_enabled`、`run_mode`、`service_enabled`、`traffic_enabled` 等属于 GUI 专属或与 procd 托管无关的参数，**不需要出现在路由器的配置里**，写了也不影响认证。
 

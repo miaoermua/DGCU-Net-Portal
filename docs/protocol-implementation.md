@@ -1,6 +1,6 @@
 # 校园网认证协议实现
 
-> 对应版本：0.5.19（来源 `Cargo.toml` 的 workspace `version`，`tauri.conf.json` 与前端 `package.json` 同步）。
+> 对应版本：0.5.20（来源 `Cargo.toml` 的 workspace `version`，`tauri.conf.json` 与前端 `package.json` 同步）。
 > 本文只描述代码里真实存在的行为，每条断言都给出文件，并尽可能精确到符号或行号；协议事实与抓包依据见[校园网认证协议分析](./campus-network-auth.md)，运行、配置与构建见[开发者文档](./developer-guide.md)。
 
 ## 一、代码地图
@@ -41,15 +41,15 @@ Portal 认证与后台自助是两套会话，代码里刻意分开（`lib.rs:1`
 
 ## 三、Portal 入口从哪里来
 
-`CmccContext` 只接受路径里含 `/portal.php/login/main/nasid/` 的可信入口 URL（`cmcc.rs:21-32`）。三条来源路径：
+`CmccContext` 只接受路径里含 `/portal.php/login/main/nasid/` 的可信入口 URL（`cmcc.rs` 的 `from_portal_url`）。三条来源路径：
 
 | 条件 | 做法 | 代码 |
 |---|---|---|
 | 用户粘贴了 Portal URL | 校验后按本机网卡上下文重写 | `controller/connection.rs` 的 `connect()` |
-| Portal URL 留空 | 按 DGCU 模板拼 `libs/portal/unify/portal.php/login/main/nasid/4/`，附加 `wlanacname=route1`、`vlan=0.0`、`iarmdst=captive.apple.com/hotspot-detect.html` | `connect()`、`cmcc.rs:80-96` |
+| Portal URL 留空 | 按 DGCU 模板拼 `libs/portal/unify/portal.php/login/main/nasid/4/`，附加 `wlanacname=route1`、`vlan=0.0`、`iarmdst=captive.apple.com/hotspot-detect.html` | `connect()`、`cmcc.rs` 的 `from_server_context_options` |
 | 模板表单不可用且 `probe_enabled` | 回退到公共 HTTP 探测发现入口 | `connect()`、`discovery.rs:72-104` |
 
-模板路径优先是因为公共探测站点常常先超时（`connect()`）。判断“模板可用”用的是 `portal_form_available`：只 GET 入口并检查表单，不提交任何凭据（`cmcc.rs:176-180`）。
+模板路径优先是因为公共探测站点常常先超时（`connect()`）。判断“模板可用”用的是 `portal_form_available`：只 GET 入口并检查表单，不提交任何凭据（`cmcc.rs` 的 `portal_form_available`）。
 
 ### 探测链
 
@@ -64,52 +64,55 @@ Portal 认证与后台自助是两套会话，代码里刻意分开（`lib.rs:1`
 
 ### 本机身份注入
 
-`with_network_context_options` 只重写 URL 上的 `wlanuserip`、`clientip`、`clientmac`、`paip`，其余参数原样保留（`cmcc.rs:41-71`）；提交表单时再用本机值覆盖 `usrip`、`usrmac`（`cmcc.rs:225-230`）。`paip` 取设置值（默认 `172.18.100.65`，`cmcc.rs:11`、`settings.rs:252-254`）；表单隐藏字段 `basip` 默认沿用服务端值，只有设置里填了才覆盖（`cmcc.rs:217-221`）。
+`with_network_context_options` 只重写 URL 上的 `wlanuserip`、`clientip`、`clientmac`、`paip`，其余参数原样保留（`cmcc.rs`）；提交表单时再用本机值覆盖 `usrip`、`usrmac`（`cmcc.rs`）。`paip` 取设置值（默认实际 Portal 网关 `172.18.100.61`，`cmcc.rs:11`、`settings.rs` 的 `default_paip`）；自助后台与 `server` / `auth_url` 仍在 `172.18.100.65`。表单隐藏字段 `basip` 默认沿用服务端值，只有设置里填了才覆盖（`cmcc.rs`）。旧配置中作为历史默认值的 `172.18.100.65` 在加载时自动迁移到 `.61`，用户自定义的其他地址不变（`settings.rs` 的 `from_bytes`）。
 
 网卡上下文来自 `network::resolve`：设置里留空时选第一个非 internal、同时具备 IPv4 与 MAC 的网卡（`network.rs:120-128`）。MAC 只认冒号分隔的 17 位写法，并排除全零与 `02:00:00:00:00:00`（`network.rs:34-47`）；库读不到 MAC 时，Linux 回退读 `/sys/class/net/<名称>/address`，macOS 回退 `ifconfig` 再回退 `networksetup`（`network.rs:49-88`）。
 
 ## 四、CMCC Portal 登录与代拨
 
-入口是 `PortalClient::cmcc_login_progress`（`cmcc.rs:191-332`），流程与抓包一致：
+入口是 `PortalClient::cmcc_login_progress`（`cmcc.rs`），它按轮调用 `cmcc_login_attempt` 做单次认证。流程与抓包一致：
 
 | 步骤 | 行为 | 代码 |
 |---|---|---|
-| 1 | GET 入口，解析出含 `usrname` 的表单；要求 `method=post`、同名字段不得重复 | `cmcc.rs:199-202`、`cmcc.rs:119-158` |
-| 2 | 表单 `action` 必须解析成 `.../login/cmcc_login/` 且在信任域内 | `cmcc.rs:203`、`cmcc.rs:333-339` |
-| 3 | 校验 `nasid`/`usrmac`/`usrip`/`portal_version`/`portal_papchap` 非空，`basip` 有值或被覆盖；否则 `InvalidResponse("认证页缺少网络上下文")` | `cmcc.rs:206-221` |
-| 4 | 只接受 `portal_version=1` + `portal_papchap=pap`，否则 `InvalidResponse("目前仅验证 Portal 1.0/PAP")` | `cmcc.rs:222-224` |
-| 5 | 校验 `success`/`fail` 两个回调地址也在信任域内且后缀正确 | `cmcc.rs:231-242` |
-| 6 | 填入 `usrname`/`passwd`/`treaty=on`，整张表单包在 `Zeroizing` 里编码后提交 | `cmcc.rs:243-258` |
-| 7 | 从响应 HTML 读隐藏表单 `cmcc_login_value`，原样再 POST 一次 | `cmcc.rs:259-275` |
-| 8 | 从 `xhr.send("l=...")` 取字面量载荷；正则不接受变量形式，取到后包 `Zeroizing` | `cmcc.rs:159-165`、`cmcc.rs:276` |
-| 9 | 每 1 秒 POST `cmcc_login_result/`（带 `l`），直到正文严格等于 `success` | `cmcc.rs:279-284` |
-| 10 | GET `login/success/`，按是否 3xx 分两条路 | `cmcc.rs:286-291` |
+| 1 | GET 入口，解析出含 `usrname` 的表单；要求 `method=post`、同名字段不得重复 | `cmcc.rs` 的 `cmcc_login_attempt` / `read_form` |
+| 2 | 表单 `action` 必须解析成 `.../login/cmcc_login/` 且在信任域内 | `cmcc.rs` 的 `checked_action` |
+| 3 | 校验 `nasid`/`usrmac`/`usrip`/`portal_version`/`portal_papchap` 非空，`basip` 有值或被覆盖；否则 `InvalidResponse("认证页缺少网络上下文")` | `cmcc.rs` 的 `cmcc_login_attempt` |
+| 4 | 只接受 `portal_version=1` + `portal_papchap=pap`，否则 `InvalidResponse("目前仅验证 Portal 1.0/PAP")` | `cmcc.rs` 的 `cmcc_login_attempt` |
+| 5 | 校验 `success`/`fail` 两个回调地址也在信任域内且后缀正确 | `cmcc.rs` 的 `checked_action` |
+| 6 | 填入 `usrname`/`passwd`/`treaty=on`，整张表单包在 `Zeroizing` 里编码后提交 | `cmcc.rs` 的 `cmcc_login_attempt` |
+| 7 | 响应含“用户已经在线”时进入踢线处理（见下），否则继续正常认证 | `cmcc.rs` 的 `already_online_page` |
+| 8 | 从响应 HTML 读隐藏表单 `cmcc_login_value`，原样再 POST 一次 | `cmcc.rs` 的 `cmcc_login_attempt` |
+| 9 | 从 `xhr.send("l=...")` 取字面量载荷；正则不接受变量形式，取到后包 `Zeroizing` | `cmcc.rs` 的 `poll_token` |
+| 10 | 每 1 秒 POST `cmcc_login_result/`（带 `l`），直到正文严格等于 `success` | `cmcc.rs` 的 `poll` |
+| 11 | GET `login/success/`，按是否 3xx 分两条路 | `cmcc.rs` 的 `cmcc_login_attempt` |
 
-**普通上线分支**：响应不是跳转时，校验成功页 `.mbody` 文本含“登录成功”，返回 `PortalLoginOutcome::Direct`（`cmcc.rs:322-327`、`cmcc.rs:166-171`）。HTTP 200 本身不代表认证成功。
+**账号已在线处理**：第 6 步提交后若正文含“用户已经在线”，页面表单必须含 `usrname`/`passwd`/`usrmac`/`usrip` 四个字段，且 `action` 经 `checked_action` 校验为信任域内精确的 `.../login/portal_useroffline/`（`cmcc.rs` 的 `already_online_page` / `cmcc_login_attempt`）。只提交这四个字段，`usrmac`/`usrip` 用本机网卡上下文覆盖，不携带其他隐藏字段，也不跟随任意外部跳转或表单 action。踢线请求失败返回 `InvalidResponse("账号已在线踢线失败")`；等待约 10 秒后重新执行完整认证，最多两轮，第三轮仍返回已在线页则报 `InvalidResponse("账号已在线重试耗尽")`；等待被取消报 `InvalidResponse("账号已在线等待超时")`。凭据与踢线载荷不进日志。`progress` 回调在循环里只按不可变借用传递，不会与重入产生借用冲突。
+
+**普通上线分支**：响应不是跳转时，校验成功页 `.mbody` 文本含“登录成功”，返回 `PortalLoginOutcome::Direct`（`cmcc.rs` 的 `cmcc_login_attempt` / `success_page`）。HTTP 200 本身不代表认证成功。
 
 **代拨分支**：响应是跳转时——
 
-1. `Location` 必须解析成 `.../login/__coa_search_page/` 且在信任域内，否则 `AppError::Redirect`（`cmcc.rs:291-297`）。
-2. GET 等待页，正文必须同时包含 `[代拨]` 与 `__coa_search/`，否则 `InvalidResponse("代拨等待页")`；这次 GET 会建立轮询所需的 Cookie（`cmcc.rs:298-302`）。
-3. 每 3 秒 POST `__coa_search/`，不带业务表单参数（`cmcc.rs:305-310`）。
-4. 收到精确的 `success` 后 GET `login/success/success/1`，再次校验成功页，返回 `PortalLoginOutcome::Dialed`（`cmcc.rs:311-321`）。
+1. `Location` 必须解析成 `.../login/__coa_search_page/` 且在信任域内，否则 `AppError::Redirect`（`cmcc.rs` 的 `cmcc_login_attempt`）。
+2. GET 等待页，正文必须同时包含 `[代拨]` 与 `__coa_search/`，否则 `InvalidResponse("代拨等待页")`；这次 GET 会建立轮询所需的 Cookie（`cmcc.rs` 的 `cmcc_login_attempt`）。
+3. 每 3 秒 POST `__coa_search/`，不带业务表单参数（`cmcc.rs` 的 `cmcc_login_attempt`）。
+4. 收到精确的 `success` 后 GET `login/success/success/1`，再次校验成功页，返回 `PortalLoginOutcome::Dialed`（`cmcc.rs` 的 `cmcc_login_attempt`）。
 
-轮询由同一个 `poll` 实现（`cmcc.rs:340-381`），Portal 与代拨共用：
+轮询由同一个 `poll` 实现（`cmcc.rs` 的 `poll`），Portal 与代拨共用：
 
-- 截止时间是 20 秒；剩余时间不够再睡一个间隔时直接返回 `Timeout`，不会超出截止时间（`cmcc.rs:351-355`）。
-- 单次请求本身再套一层剩余时间超时（`cmcc.rs:362-372`）。
-- 判定条件是响应正文严格等于 `success`；其他非空正文继续等待，与抓包页面的行为一致（`cmcc.rs:373-379`）。
-- 正文超过 8192 字节说明返回的是页面而不是状态，判为 `InvalidResponse("状态查询返回页面")`（`cmcc.rs:377-379`）。
+- 截止时间是 20 秒；剩余时间不够再睡一个间隔时直接返回 `Timeout`，不会超出截止时间（`cmcc.rs` 的 `poll`）。
+- 单次请求本身再套一层剩余时间超时（`cmcc.rs` 的 `poll`）。
+- 判定条件是响应正文严格等于 `success`；其他非空正文继续等待，与抓包页面的行为一致（`cmcc.rs` 的 `poll`）。
+- 正文超过 8192 字节说明返回的是页面而不是状态，判为 `InvalidResponse("状态查询返回页面")`（`cmcc.rs` 的 `poll`）。
 
 代拨没有独立的适配器或 PPPOE 实现：它就是 Portal 登录里的一段 HTTP 轮询，是否进入由服务端响应决定。`PortalLoginOutcome::Dialed` 对应的界面文案是“Portal 与代拨均已确认成功”（`connect()` 的消息匹配）。
 
 ### 信任域校验
 
-所有从页面里读到的 URL（表单 `action`、回调地址、跳转 `Location`）都要过 `checked_action` → `trusted_url`：origin 必须等于配置服务器，path 必须以配置路径为前缀，并且解析结果必须正好等于预期的那个端点，任何一条不满足就返回 `AppError::Redirect`（`cmcc.rs:333-339`、`lib.rs:365-371`）。`Self::text` 也会在遇到跳转时直接报 `Redirect`，因为客户端禁用了自动跟随（`lib.rs:372-375`）。
+所有从页面里读到的 URL（表单 `action`、回调地址、跳转 `Location`）都要过 `checked_action` → `trusted_url`：origin 必须等于配置服务器，path 必须以配置路径为前缀，并且解析结果必须正好等于预期的那个端点，任何一条不满足就返回 `AppError::Redirect`（`cmcc.rs` 的 `checked_action`、`lib.rs` 的 `trusted_url`）。`Self::text` 也会在遇到跳转时直接报 `Redirect`，因为客户端禁用了自动跟随（`lib.rs:372-375`）。
 
 ### 登录进度
 
-`Phase` 是登录期间的进度回调枚举，只有六个值：`Discovering`、`ReadingForm`、`Authenticating`、`WaitingPortal`、`WaitingDial`、`Accepted`（`cmcc.rs:104-113`）。它不是连接状态机，界面文案映射在 `crates/portal-gui/frontend/src/usePortal.ts:28`。
+`Phase` 是登录期间的进度回调枚举，只有六个值：`Discovering`、`ReadingForm`、`Authenticating`、`WaitingPortal`、`WaitingDial`、`Accepted`（`cmcc.rs` 的 `Phase`）。它不是连接状态机，界面文案映射在 `crates/portal-gui/frontend/src/usePortal.ts:28`。
 
 ## 五、LFRadius 后台接口
 

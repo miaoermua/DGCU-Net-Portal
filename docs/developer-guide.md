@@ -1,6 +1,6 @@
 # 开发者文档
 
-> 对应版本：0.5.19。运行、配置与构建说明。
+> 对应版本：0.5.20。运行、配置与构建说明。
 > 协议事实与抓包依据见[校园网认证协议分析](./campus-network-auth.md)，代码如何实现这些协议（含状态、错误、时序常量与算法）见[校园网认证协议实现](./protocol-implementation.md)。
 
 DGCU 校园网客户端。当前工作区只保留两个 Rust package：
@@ -26,8 +26,8 @@ cargo run -p portal-cli -- status
 cargo run -p portal-cli -- sessions
 cargo run -p portal-cli -- config show
 cargo run -p portal-cli -- config set interface en0
-cargo run -p portal-cli -- config set paip 172.18.100.65
-cargo run -p portal-cli -- config set basip 172.18.100.61
+cargo run -p portal-cli -- config set paip 172.18.100.61
+cargo run -p portal-cli -- config set basip 192.0.2.10
 # 恢复为使用认证表单返回值
 cargo run -p portal-cli -- config set basip auto
 cargo run -p portal-cli -- config set refresh 1m
@@ -90,10 +90,10 @@ cargo run -p portal-cli -- service enable
 
 | 字段 | 默认值 | 说明 |
 |---|---|---|
-| `server` | `http://172.18.100.65/lfradius/` | LFRadius 后台地址（`lib.rs:21`）；必须是 http(s)、不含凭据、query 与 fragment（`lib.rs:250-272`） |
+| `server` | `http://172.18.100.65/lfradius/` | LFRadius 自助后台 / Portal 服务器地址（`lib.rs:21`）；必须是 http(s)、不含凭据、query 与 fragment（`lib.rs:250-272`） |
 | `auth_url` | `{server}web/admin/login` | 只用于界面上的“打开认证网站”，认证流程不读它（`usePortal.ts:226`、`crates/portal-gui/src/main.rs:342-348`） |
 | `probe_url` | `http://captive.apple.com/hotspot-detect.html` | 公共探测的起点，另有两个内置备用探测地址 |
-| `paip` | `172.18.100.65` | Portal 侧地址，写进入口 URL；必须是合法 IP（`settings.rs:192-194`） |
+| `paip` | `172.18.100.61` | 实际 Portal（Panabit 网关）地址，写进入口 URL 查询参数；必须是合法 IP（`cmcc.rs:11`、`settings.rs`）。旧配置里的 `172.18.100.65` 会在加载时自动迁移到新默认值，其他自定义值原样保留。 |
 | `basip` | 空 | 空表示沿用认证表单返回的隐藏值；填写后才覆盖，必须是合法 IP（`settings.rs:195-199`） |
 | `probe_enabled` | `true` | 只在 DGCU 模板表单不可用时才回退公共探测 |
 | `refresh_policy` | `one_minute` | `one_minute` / `disabled`（`settings.rs:31-37`） |
@@ -109,11 +109,11 @@ cargo run -p portal-cli -- service enable
 | `show_sessions`、`log_enabled` | `false`、`false` | 界面偏好 |
 | `theme_mode` | `system` | `system` / `light` / `dark`（`settings.rs:12-19`） |
 
-0.4.7 及以前的配置只有 `tray_startup` 布尔值；缺 `run_mode` 字段时按旧值升级，`true` 对应 `tray_startup`，避免老配置被默认值悄悄换成另一种退出行为（`settings.rs:215-229`）。
+0.4.7 及以前的配置只有 `tray_startup` 布尔值；缺 `run_mode` 字段时按旧值升级，`true` 对应 `tray_startup`，避免老配置被默认值悄悄换成另一种退出行为（`settings.rs` 的 `from_bytes`）。0.5.19 及以前把 `paip` 默认成后台地址 `172.18.100.65`；加载旧配置时若 `paip` 正好是这个历史默认值，会自动迁移到实际 Portal 网关 `172.18.100.61`，用户自定义的其他地址不会被覆盖。迁移结果按正常流程落盘，不会每次启动重复迁移。
 
 ## 认证行为
 
-留空 Portal URL 时，daemon 先按 DGCU CMCC 模板构造 `main/nasid/4/` 入口，读取表单并执行 Unify 认证。模板失败且 `probe_enabled` 开启时，才回退到公共 HTTP 探测。Portal 参数使用所选网卡当前 IPv4/MAC，`paip` 默认是 `172.18.100.65`，可按学校修改；`basip` 默认留空并使用认证表单返回值，填写后才覆盖该返回值。后台接口使用 LFRadius `home.php` API。三条入口来源与探测链的约束见[协议实现·第三节](./protocol-implementation.md#三portal-入口从哪里来)。
+留空 Portal URL 时，daemon 先按 DGCU CMCC 模板构造 `main/nasid/4/` 入口，读取表单并执行 Unify 认证。模板失败且 `probe_enabled` 开启时，才回退到公共 HTTP 探测。Portal 参数使用所选网卡当前 IPv4/MAC，`paip` 默认是实际 Portal 网关 `172.18.100.61`（自助后台与 `server` / `auth_url` 仍在 `172.18.100.65`），可按学校修改；`basip` 默认留空并使用认证表单返回值，填写后才覆盖该返回值。后台接口使用 LFRadius `home.php` API。三条入口来源与探测链的约束见[协议实现·第三节](./protocol-implementation.md#三portal-入口从哪里来)。
 
 默认轮询策略：
 
