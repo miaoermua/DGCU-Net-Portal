@@ -2840,7 +2840,7 @@ dependencies = [
 
 [[package]]
 name = "portal-cli"
-version = "0.5.19"
+version = "0.5.20"
 dependencies = [
  "clap",
  "directories",
@@ -2862,7 +2862,7 @@ dependencies = [
 
 [[package]]
 name = "portal-gui"
-version = "0.5.19"
+version = "0.5.20"
 dependencies = [
  "directories",
  "portal-cli",

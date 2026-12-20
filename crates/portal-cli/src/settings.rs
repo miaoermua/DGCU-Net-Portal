@@ -224,6 +224,12 @@ impl Settings {
         {
             value.run_mode = RunMode::TrayStartup;
         }
+        // 0.5.19 及以前把 paip 默认成 LFRadius 后台地址（172.18.100.65）；
+        // 实际 Portal 网关是 172.18.100.61。只迁移那个历史默认值，用户自定义的
+        // 其他地址原样保留；缺 paip 的配置已由 serde(default) 取新默认值。
+        if value.paip == LEGACY_PAIP {
+            value.paip = default_paip();
+        }
         value
     }
     pub fn save(&self) -> Result<(), String> {
@@ -248,6 +254,9 @@ impl Settings {
         Ok(())
     }
 }
+/// 0.5.19 及以前写进配置文件的历史默认 paip；只迁移这个精确值。
+const LEGACY_PAIP: &str = "172.18.100.65";
+
 fn default_paip() -> String {
     crate::cmcc::PORTAL_PAIP.into()
 }
@@ -328,6 +337,44 @@ mod tests {
     #[test]
     fn fresh_settings_default_to_lightweight() {
         assert_eq!(Settings::default().run_mode, RunMode::Lightweight);
+    }
+
+    #[test]
+    fn legacy_paip_migrates_to_portal_gateway() {
+        // 0.5.19 及以前写进配置的后台地址，加载时换成实际 Portal 网关。
+        let settings = Settings::from_bytes(br#"{"paip":"172.18.100.65"}"#);
+        assert_eq!(settings.paip, "172.18.100.61");
+        // 迁移后的值再次加载不应变化，避免每次启动都改一遍再落盘。
+        let saved = serde_json::to_vec(&settings).unwrap();
+        assert_eq!(Settings::from_bytes(&saved).paip, "172.18.100.61");
+    }
+
+    #[test]
+    fn missing_paip_uses_new_default() {
+        let settings = Settings::from_bytes(br#"{"probe_enabled":false}"#);
+        assert_eq!(settings.paip, crate::cmcc::PORTAL_PAIP);
+        assert_eq!(settings.paip, "172.18.100.61");
+    }
+
+    #[test]
+    fn custom_paip_is_preserved() {
+        for custom in ["192.0.2.66", "172.18.100.250", "10.0.0.1"] {
+            let bytes = format!(r#"{{"paip":"{custom}"}}"#);
+            assert_eq!(Settings::from_bytes(bytes.as_bytes()).paip, custom);
+        }
+    }
+
+    #[test]
+    fn paip_migration_keeps_other_fields() {
+        let settings = Settings::from_bytes(
+            br#"{"paip":"172.18.100.65","server":"http://example.test/lfradius/","username":"test-user","refresh_policy":"disabled","basip":"192.0.2.10","tray_startup":true}"#,
+        );
+        assert_eq!(settings.paip, "172.18.100.61");
+        assert_eq!(settings.server, "http://example.test/lfradius/");
+        assert_eq!(settings.username, "test-user");
+        assert_eq!(settings.refresh_policy, RefreshPolicy::Disabled);
+        assert_eq!(settings.basip, "192.0.2.10");
+        assert_eq!(settings.run_mode, RunMode::TrayStartup);
     }
     #[test]
     fn changing_display_preferences_does_not_change_authentication_options() {

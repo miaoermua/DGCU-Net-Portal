@@ -7,8 +7,9 @@ use url::Url;
 use zeroize::Zeroizing;
 
 const LOGIN: &str = "libs/portal/unify/portal.php/login/";
-/// The LFRadius Portal backend address used as the standard `paip` value.
-pub const PORTAL_PAIP: &str = "172.18.100.65";
+/// 实际 Portal 网关地址，作为默认 `paip` 写入入口 URL 查询参数。
+/// LFRadius 自助后台与 `server` / `auth_url` 仍在 172.18.100.65，两者不是同一台设备。
+pub const PORTAL_PAIP: &str = "172.18.100.61";
 
 /// Contains a trusted entry URL, never assumes `paip` equals the hidden `basip`.
 pub struct CmccContext {
@@ -170,6 +171,25 @@ fn success_page(html: &str) -> bool {
         .contains("登录成功")
 }
 
+/// 浏览器抓包里，账号已在线时提交 `cmcc_login/` 会返回带
+/// "用户已经在线" 文案的页面，表单 action 指向 `portal_useroffline/`。
+fn already_online_page(html: &str) -> bool {
+    Document::from(html).text().contains("用户已经在线")
+}
+
+/// 踢线后等网关释放会话；测试里缩短到毫秒级，避免拖慢回归。
+#[cfg(not(test))]
+const OFFLINE_RETRY_WAIT: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const OFFLINE_RETRY_WAIT: Duration = Duration::from_millis(50);
+/// "已在线 → 踢线 → 重试" 最多两轮，再遇到就是网关没放会话，不能无限循环。
+const MAX_OFFLINE_KICKS: usize = 2;
+
+enum LoginAttempt {
+    Done(PortalLoginOutcome),
+    AlreadyOnline,
+}
+
 impl PortalClient {
     /// Check that a Portal entry returns the expected login form without
     /// submitting credentials. Used before the optional public probe fallback.
@@ -195,6 +215,38 @@ impl PortalClient {
         password: &str,
         progress: F,
     ) -> Result<PortalLoginOutcome, AppError> {
+        let mut kicks = 0usize;
+        loop {
+            match self
+                .cmcc_login_attempt(context, username, password, &progress, kicks)
+                .await?
+            {
+                LoginAttempt::Done(outcome) => return Ok(outcome),
+                LoginAttempt::AlreadyOnline => {
+                    kicks += 1;
+                    // 等待有上限，避免外部取消把用户卡在"已在线"状态里。
+                    timeout(
+                        OFFLINE_RETRY_WAIT + Duration::from_millis(500),
+                        sleep(OFFLINE_RETRY_WAIT),
+                    )
+                    .await
+                    .map_err(|_| AppError::InvalidResponse("账号已在线等待超时"))?;
+                }
+            }
+        }
+    }
+
+    /// 单次完整认证。遇到"用户已经在线"页时完成踢线并返回 `AlreadyOnline`，
+    /// 由上层决定是否重试；`progress` 只按不可变借用传递，循环不会与其冲突。
+    /// `kicks` 是已经用掉的踢线次数，达到上限时直接报重试耗尽，不再发踢线请求。
+    async fn cmcc_login_attempt<F: Fn(Phase)>(
+        &self,
+        context: &CmccContext,
+        username: &str,
+        password: &str,
+        progress: &F,
+        kicks: usize,
+    ) -> Result<LoginAttempt, AppError> {
         let entry = self.trusted_url(&context.portal_url)?;
         self.logs.record(crate::logging::Event::ReadForm);
         progress(Phase::ReadingForm);
@@ -256,6 +308,54 @@ impl PortalClient {
                 .await?,
         )
         .await?;
+        if already_online_page(&html) {
+            if kicks >= MAX_OFFLINE_KICKS {
+                return Err(AppError::InvalidResponse("账号已在线重试耗尽"));
+            }
+            // 已在线页的隐藏字段只有这四个；校验 action 是本机可信 Portal 的
+            // 精确路径后才提交，绝不跟随任意跳转或表单 action。
+            let offline = read_form(&html, "usrname")
+                .map_err(|_| AppError::InvalidResponse("账号已在线表单无效"))?;
+            for name in ["usrname", "passwd", "usrmac", "usrip"] {
+                if !offline.fields.contains_key(name) {
+                    return Err(AppError::InvalidResponse("账号已在线表单缺少必要字段"));
+                }
+            }
+            let kick = self.checked_action(&entry, &offline.action, "portal_useroffline/")?;
+            let mut fields: BTreeMap<String, String> = BTreeMap::new();
+            fields.insert("usrname".into(), username.into());
+            fields.insert("passwd".into(), password.into());
+            // 与正常认证一致：本机网卡信息优先于页面里的隐藏值。
+            fields.insert(
+                "usrmac".into(),
+                context
+                    .local_mac
+                    .clone()
+                    .unwrap_or_else(|| offline.fields["usrmac"].clone()),
+            );
+            fields.insert(
+                "usrip".into(),
+                context
+                    .local_ipv4
+                    .clone()
+                    .unwrap_or_else(|| offline.fields["usrip"].clone()),
+            );
+            let fields: Vec<(String, String)> = fields.into_iter().collect();
+            let fields = Zeroizing::new(fields);
+            self.logs.record(crate::logging::Event::Submit);
+            // 踢线失败必须报自己的错误，不能退化成"缺少认证表单"。
+            let response = self
+                .client
+                .post(kick)
+                .form(&*fields)
+                .send()
+                .await
+                .map_err(|_| AppError::InvalidResponse("账号已在线踢线失败"))?;
+            Self::text(response)
+                .await
+                .map_err(|_| AppError::InvalidResponse("账号已在线踢线失败"))?;
+            return Ok(LoginAttempt::AlreadyOnline);
+        }
         let hidden = read_form(&html, "cmcc_login_value")?;
         let submit = self.checked_action(&submit, &hidden.action, "cmcc_login/")?;
         let token = Zeroizing::new(
@@ -328,7 +428,7 @@ impl PortalClient {
         };
         progress(Phase::Accepted);
         self.logs.record(crate::logging::Event::Accepted);
-        Ok(outcome)
+        Ok(LoginAttempt::Done(outcome))
     }
     fn checked_action(&self, base: &Url, action: &str, suffix: &str) -> Result<Url, AppError> {
         let target = self.trusted_url(base.join(action)?.as_str())?;

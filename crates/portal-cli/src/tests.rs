@@ -1,4 +1,5 @@
 use super::*;
+use crate::network::NetworkContext;
 use std::{
     io::{Read, Write},
     net::TcpListener,
@@ -64,6 +65,14 @@ pub(crate) struct Mock {
     sessions: Arc<Mutex<Vec<Vec<serde_json::Value>>>>,
     /// 打开后 `onlinelog` 一律返回失败信封：复现「登录成功但会话查询失败」。
     fail_sessions: Arc<AtomicBool>,
+    /// `online` 模式下 `cmcc_login/` 先返回几次「用户已经在线」页。
+    online_remaining: Arc<Mutex<usize>>,
+    /// 让踢线请求返回 500，复现踢线失败。
+    fail_kick: Arc<AtomicBool>,
+    /// 把已在线页的表单 action 指向外部域名，验证凭据不会被发出。
+    foreign_offline_action: Arc<AtomicBool>,
+    /// 已在线页少一个隐藏字段，验证明确报错。
+    missing_offline_field: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
 }
 impl Drop for Mock {
@@ -89,6 +98,14 @@ impl Mock {
         let sessions2 = sessions.clone();
         let fail_sessions = Arc::new(AtomicBool::new(false));
         let fail_sessions2 = fail_sessions.clone();
+        let online_remaining = Arc::new(Mutex::new(0usize));
+        let online_remaining2 = online_remaining.clone();
+        let fail_kick = Arc::new(AtomicBool::new(false));
+        let fail_kick2 = fail_kick.clone();
+        let foreign_offline_action = Arc::new(AtomicBool::new(false));
+        let foreign_offline_action2 = foreign_offline_action.clone();
+        let missing_offline_field = Arc::new(AtomicBool::new(false));
+        let missing_offline_field2 = missing_offline_field.clone();
         let handle = thread::spawn(move || {
             let mut onlinelog_calls = 0usize;
             while !stop2.load(Ordering::Relaxed) {
@@ -178,12 +195,43 @@ impl Mock {
                     )
                 } else if path.ends_with("cmcc_login/") && body.starts_with("cmcc_login_value=") {
                     "<script>xhr.send(\"l=b3BhcXVl+/==\");</script>".into()
+                } else if mode == "online" && path.ends_with("cmcc_login/") && {
+                    let mut remaining = online_remaining2.lock().unwrap();
+                    if *remaining > 0 {
+                        *remaining -= 1;
+                        true
+                    } else {
+                        false
+                    }
+                } {
+                    let action = if foreign_offline_action2.load(Ordering::Relaxed) {
+                        "http://untrusted.test/lfradius/libs/portal/unify/portal.php/login/portal_useroffline/".to_string()
+                    } else {
+                        format!("{base2}libs/portal/unify/portal.php/login/portal_useroffline/")
+                    };
+                    let usrip = if missing_offline_field2.load(Ordering::Relaxed) {
+                        String::new()
+                    } else {
+                        "<input type='hidden' name='usrip' value='192.0.2.2'>".to_string()
+                    };
+                    format!(
+                        "<div class='mbody'>用户已经在线，请先下线</div><form method='post' action='{action}'><input type='hidden' name='usrname' value='test-user'><input type='hidden' name='passwd' value='stored-hash'><input type='hidden' name='usrmac' value='02:00:00:00:00:01'>{usrip}<input type='hidden' name='unused' value='do-not-send'></form>"
+                    )
+                } else if mode == "online" && path.ends_with("portal_useroffline/") {
+                    if fail_kick2.load(Ordering::Relaxed) {
+                        status = 500;
+                    }
+                    "<div class='mbody'>已下线</div>".into()
                 } else if path.ends_with("cmcc_login/") {
                     extra = "Set-Cookie: portal=synthetic; Path=/\r\n".into();
                     "<form method='post' action='/lfradius/libs/portal/unify/portal.php/login/cmcc_login/'><input value='opaque+/==' name='cmcc_login_value'></form>".into()
                 } else if path.ends_with("cmcc_login_result/") {
                     "success".into()
-                } else if path.ends_with("success/") && mode != "direct" && mode != "fake" {
+                } else if path.ends_with("success/")
+                    && mode != "direct"
+                    && mode != "fake"
+                    && mode != "online"
+                {
                     status = 302;
                     extra = if mode == "evil" {
                         "Location: https://example.org/__coa_search_page/\r\n".into()
@@ -250,6 +298,10 @@ impl Mock {
             requests,
             sessions,
             fail_sessions,
+            online_remaining,
+            fail_kick,
+            foreign_offline_action,
+            missing_offline_field,
             handle: Some(handle),
         }
     }
@@ -265,6 +317,19 @@ impl Mock {
     /// 恢复 `onlinelog` 的正常脚本行为。
     pub(crate) fn allow_session_queries(&self) {
         self.fail_sessions.store(false, Ordering::Relaxed);
+    }
+    /// 让接下来 `count` 次 `cmcc_login/` 返回「用户已经在线」页。
+    pub(crate) fn return_online_pages(&self, count: usize) {
+        *self.online_remaining.lock().unwrap() = count;
+    }
+    pub(crate) fn fail_kick(&self) {
+        self.fail_kick.store(true, Ordering::Relaxed);
+    }
+    pub(crate) fn foreign_offline_action(&self) {
+        self.foreign_offline_action.store(true, Ordering::Relaxed);
+    }
+    pub(crate) fn omit_offline_usrip(&self) {
+        self.missing_offline_field.store(true, Ordering::Relaxed);
     }
     pub(crate) fn context(&self) -> CmccContext {
         CmccContext::from_portal_url(&format!(
@@ -296,6 +361,154 @@ async fn direct_and_hidden_basip_and_encoded_token() {
     assert!(hidden.contains("opaque%2B%2F%3D%3D"));
     assert!(hidden.contains("portal=synthetic"));
 }
+
+/// `online` 模式不注入已在线页时，认证路径与 `direct` 完全一致。
+#[tokio::test]
+async fn online_mode_without_online_page_keeps_normal_flow() {
+    let mock = Mock::new("online");
+    let client = PortalClient::new(&mock.base).unwrap();
+    assert_eq!(
+        client
+            .cmcc_login(&mock.context(), "test-user", "secret-placeholder")
+            .await
+            .unwrap(),
+        PortalLoginOutcome::Direct
+    );
+    let requests = mock.requests.lock().unwrap();
+    assert!(!requests.iter().any(|r| r.contains("portal_useroffline/")));
+    let hidden = requests
+        .iter()
+        .find(|r| r.contains("cmcc_login_value="))
+        .unwrap();
+    assert!(hidden.contains("opaque%2B%2F%3D%3D"));
+}
+
+/// 首次提交遇到「用户已经在线」→ 踢线 → 重新完整认证，最终成功。
+#[tokio::test]
+async fn already_online_is_kicked_then_reauthenticated() {
+    let mock = Mock::new("online");
+    mock.return_online_pages(1);
+    let client = PortalClient::new(&mock.base).unwrap();
+    let network = NetworkContext {
+        interface_name: "en0".into(),
+        ipv4: "192.0.2.77".into(),
+        mac: "02:11:22:33:44:55".into(),
+    };
+    let context = CmccContext::with_network_context(&mock.context().portal_url, &network).unwrap();
+    assert_eq!(
+        client
+            .cmcc_login(&context, "test-user", "secret-placeholder")
+            .await
+            .unwrap(),
+        PortalLoginOutcome::Direct
+    );
+    let requests = mock.requests.lock().unwrap();
+    let kicks: Vec<_> = requests
+        .iter()
+        .filter(|r| {
+            r.starts_with("POST /lfradius/libs/portal/unify/portal.php/login/portal_useroffline/")
+        })
+        .collect();
+    assert_eq!(kicks.len(), 1, "只应踢线一次");
+    let kick = kicks[0];
+    assert!(kick.contains("usrip=192.0.2.77"));
+    assert!(kick.contains("usrmac=02%3A11%3A22%3A33%3A44%3A55"));
+    // 其余隐藏字段（比如 unused / nasid / basip）不该跟着踢线请求发出。
+    assert!(!kick.contains("unused="));
+    assert!(!kick.contains("nasid="));
+    assert!(!kick.contains("basip="));
+    // 重新认证的完整流程仍然执行，并能取回隐藏载荷。
+    assert!(requests.iter().any(|r| r.contains("cmcc_login_value=")));
+    assert!(requests.last().unwrap().contains("success/"));
+    assert!(
+        !requests.iter().any(|r| r.contains("stored-hash")),
+        "页面里的凭据原文不得被回传"
+    );
+}
+
+#[tokio::test]
+async fn kick_failure_has_its_own_error() {
+    let mock = Mock::new("online");
+    mock.return_online_pages(1);
+    mock.fail_kick();
+    let client = PortalClient::new(&mock.base).unwrap();
+    let result = client
+        .cmcc_login(&mock.context(), "test-user", "secret-placeholder")
+        .await;
+    assert!(
+        matches!(result, Err(AppError::InvalidResponse("账号已在线踢线失败"))),
+        "unexpected result: {result:?}"
+    );
+}
+
+#[tokio::test]
+async fn foreign_offline_action_is_rejected_without_sending_credentials() {
+    let mock = Mock::new("online");
+    mock.return_online_pages(1);
+    mock.foreign_offline_action();
+    let client = PortalClient::new(&mock.base).unwrap();
+    let secret = "secret-placeholder";
+    let result = client
+        .cmcc_login(&mock.context(), "test-user", secret)
+        .await;
+    assert!(
+        matches!(result, Err(AppError::Redirect)),
+        "unexpected result: {result:?}"
+    );
+    let requests = mock.requests.lock().unwrap();
+    // 外部 action 既不能被访问，也不能收到任何踢线请求。最初的认证提交仍会
+    // 包含凭据，但只发往本机可信 Portal 的 cmcc_login/，不能因此判失败。
+    assert!(!requests.iter().any(|r| r.contains("untrusted.test")));
+    assert!(!requests.iter().any(|r| r.contains("portal_useroffline/")));
+    assert!(
+        requests
+            .iter()
+            .any(|r| r.contains("cmcc_login/") && r.contains(secret))
+    );
+}
+
+#[tokio::test]
+async fn incomplete_offline_form_is_rejected() {
+    let mock = Mock::new("online");
+    mock.return_online_pages(1);
+    mock.omit_offline_usrip();
+    let client = PortalClient::new(&mock.base).unwrap();
+    let result = client
+        .cmcc_login(&mock.context(), "test-user", "secret-placeholder")
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(AppError::InvalidResponse("账号已在线表单缺少必要字段"))
+        ),
+        "unexpected result: {result:?}"
+    );
+    let requests = mock.requests.lock().unwrap();
+    assert!(!requests.iter().any(|r| r.contains("portal_useroffline/")));
+}
+
+#[tokio::test]
+async fn repeated_online_pages_exhaust_retries() {
+    let mock = Mock::new("online");
+    mock.return_online_pages(3);
+    let client = PortalClient::new(&mock.base).unwrap();
+    let result = client
+        .cmcc_login(&mock.context(), "test-user", "secret-placeholder")
+        .await;
+    assert!(
+        matches!(result, Err(AppError::InvalidResponse("账号已在线重试耗尽"))),
+        "unexpected result: {result:?}"
+    );
+    let kicks = mock
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.contains("portal_useroffline/"))
+        .count();
+    assert_eq!(kicks, 2, "最多两轮踢线重试");
+}
+
 #[tokio::test]
 async fn dial_follows_wait_page_and_retains_cookies() {
     let mock = Mock::new("dial");
