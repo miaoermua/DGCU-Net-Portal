@@ -94,6 +94,8 @@ impl ReconnectCheckpoint {
             missing_since: _,
             // 网络环境是外部观测事实，不属于一次连接事务。
             network_state: _,
+            // 最新探测分类同样是外部观测事实，只保留、不恢复。
+            network_observation: _,
         } = c;
         Self {
             api: api.clone(),
@@ -225,8 +227,12 @@ impl Controller {
                 .is_some_and(|at| at.elapsed() >= MISSING_CONFIRM_DURATION);
         // 网络环境保护：开关打开时只有确认在校园网才允许自动重拨。
         // 关闭时完全跳过这条限制，保持旧版行为。
-        let network_allowed =
-            !self.settings.campus_network_detection || self.network_state.allows_auto_redial();
+        // B1：稳定状态是 Campus 但最新一次探测已不再支持它（如 Portal 离线后
+        // 证据变 Unknown、或尚未探测），暂缓自动重拨，等待证据恢复——不能让
+        // 过期 Campus 授权重拨。去抖状态机本身不动。
+        let network_allowed = !self.settings.campus_network_detection
+            || (self.network_state.allows_auto_redial()
+                && self.network_state.supports(self.network_observation));
         if !self.auto_auth_allowed()
             || !network_allowed
             || !missing_confirmed

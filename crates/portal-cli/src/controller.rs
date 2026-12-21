@@ -148,6 +148,9 @@ pub struct Controller {
     /// 去抖后的校园网环境状态。默认 Unknown：探测任务未启动或开关关闭时
     /// 不会假装已经确认校园网。
     pub(super) network_state: network::campus::NetworkState,
+    /// 最近一次探测的分类（去抖前）。开关关闭或尚未探测时为 None。
+    /// 重拨判定用它校验稳定状态是否仍被当前证据支持。
+    pub(super) network_observation: Option<network::campus::NetworkState>,
     /// 会话掉线重拨的连续失败次数；成功绑定会话或显式释放后归零。
     attempts: u32,
     /// 网络层恢复的独立退避计数；与 `attempts`（会话掉线重拨）互不干扰。
@@ -218,6 +221,7 @@ impl Controller {
             missing: 0,
             missing_since: None,
             network_state: network::campus::NetworkState::Unknown,
+            network_observation: None,
             attempts: 0,
             network_attempts: 0,
             last_attempt: None,
@@ -300,6 +304,20 @@ impl Controller {
     /// 更新去抖后的网络环境状态。只有探测任务在开关打开时调用。
     pub(crate) fn set_network_state(&mut self, state: network::campus::NetworkState) {
         self.network_state = state;
+    }
+
+    /// 探测结果写回入口：同时记录本次观测的稳定状态与最新分类。
+    ///
+    /// 写回前调用方（探测任务）必须重核代次与网络快照——旧网络的迟到结果
+    /// 不能污染新状态（B2）。`observation` 是去抖前的最新分类，供重拨判定
+    /// 判断稳定状态是否仍被当前证据支持（B1）。
+    pub(crate) fn apply_network_probe(
+        &mut self,
+        state: network::campus::NetworkState,
+        observation: Option<network::campus::NetworkState>,
+    ) {
+        self.network_state = state;
+        self.network_observation = observation;
     }
 
     /// 会话消失或连接失败时，Memory 模式是否该立刻丢弃本地登录态。
