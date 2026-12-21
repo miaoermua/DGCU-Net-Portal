@@ -52,6 +52,18 @@ impl NetworkState {
     pub fn is_settled(self) -> bool {
         !matches!(self, Self::Unknown)
     }
+
+    /// Whether the most recent observation still supports this settled state.
+    ///
+    /// `Unknown` is deliberately not evidence for anything: while the newest
+    /// probe disagrees with (or is missing from) a settled state, auto-redial
+    /// must wait instead of acting on stale evidence.
+    pub fn supports(self, observed: Option<NetworkState>) -> bool {
+        match observed {
+            Some(current) => self != NetworkState::Unknown && self == current,
+            None => false,
+        }
+    }
 }
 
 /// A single probe result, before debouncing.
@@ -162,6 +174,9 @@ pub struct CampusNetworkDetector {
     candidate: Option<NetworkState>,
     streak: u8,
     generation: u64,
+    /// Classification of the most recent observation, before debouncing.
+    /// `None` until the first observation arrives.
+    latest: Option<NetworkState>,
 }
 
 impl Default for CampusNetworkDetector {
@@ -177,11 +192,20 @@ impl CampusNetworkDetector {
             candidate: None,
             streak: 0,
             generation: 0,
+            latest: None,
         }
     }
 
     pub fn state(&self) -> NetworkState {
         self.state
+    }
+
+    /// Classification of the newest observation, or `None` before any probe.
+    ///
+    /// Auto-redial consults this instead of only the stable state: a stale
+    /// `Campus` must not authorize redial once fresh evidence is `Unknown`.
+    pub fn latest_observation(&self) -> Option<NetworkState> {
+        self.latest
     }
 
     /// Feed one observation tagged with the current network generation.
@@ -191,8 +215,10 @@ impl CampusNetworkDetector {
             self.state = NetworkState::Unknown;
             self.candidate = None;
             self.streak = 0;
+            self.latest = None;
         }
         let observed = observation.state();
+        self.latest = Some(observed);
         if observed == NetworkState::Unknown {
             self.candidate = None;
             self.streak = 0;
@@ -314,6 +340,30 @@ mod tests {
         assert_eq!(detector.state(), NetworkState::Campus);
         detector.observe(NetworkObservation::new(false, false), 2);
         assert_eq!(detector.state(), NetworkState::Unknown);
+    }
+
+    #[test]
+    fn stable_campus_not_supported_by_unknown_evidence() {
+        let mut detector = CampusNetworkDetector::new();
+        for _ in 0..3 {
+            detector.observe(NetworkObservation::new(true, true), 0);
+        }
+        assert!(detector.state().supports(detector.latest_observation()));
+        detector.observe(NetworkObservation::new(true, false), 0);
+        assert_eq!(detector.state(), NetworkState::Campus);
+        assert_eq!(detector.latest_observation(), Some(NetworkState::Unknown));
+        assert!(!detector.state().supports(detector.latest_observation()));
+        detector.observe(NetworkObservation::new(true, true), 0);
+        assert!(detector.state().supports(detector.latest_observation()));
+    }
+
+    #[test]
+    fn no_observation_supports_nothing() {
+        let detector = CampusNetworkDetector::new();
+        assert!(detector.latest_observation().is_none());
+        assert!(!NetworkState::Campus.supports(None));
+        assert!(!NetworkState::Unknown.supports(None));
+        assert!(NetworkState::Campus.supports(Some(NetworkState::Campus)));
     }
 
     #[test]
