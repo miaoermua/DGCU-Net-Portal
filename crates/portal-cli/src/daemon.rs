@@ -376,8 +376,7 @@ fn spawn_network_probe(state: Arc<State>) {
             // B1/B3 边界：网卡解析失败（枚举失败、IPv4 缺失、无可用候选）是
             // 明确的失效路径，不是普通丢弃——旧 Campus 观测必须立即失效，
             // 否则 reconnect 仍会拿过期证据授权自动重拨。
-            let started_context = crate::network::resolve(&interface).ok().flatten();
-            if started_context.is_none() {
+            let Some(started_context) = crate::network::resolve(&interface).ok().flatten() else {
                 detector = CampusNetworkDetector::new();
                 generation = generation.wrapping_add(1);
                 last_snapshot = None;
@@ -387,16 +386,11 @@ fn spawn_network_probe(state: Arc<State>) {
                     .apply_network_probe(crate::network::campus::NetworkState::Unknown, None);
                 tokio::time::sleep(PROBE_INTERVAL).await;
                 continue;
-            }
-            let ipv4 = started_context
-                .as_ref()
-                .and_then(|ctx| ctx.ipv4.parse::<std::net::Ipv4Addr>().ok());
+            };
+            let ipv4 = started_context.ipv4.parse::<std::net::Ipv4Addr>().ok();
             // B3：MAC 缺失在快照比较之前处理——避免每周期重复推进 generation
             // 和撤销状态（MAC 持续缺失时状态始终是 Unknown，无需反复重置）。
-            let mac_missing = started_context
-                .as_ref()
-                .is_some_and(|ctx| ctx.mac.trim().is_empty());
-            if mac_missing {
+            if started_context.mac.trim().is_empty() {
                 detector = CampusNetworkDetector::new();
                 generation = generation.wrapping_add(1);
                 last_snapshot = None;
@@ -411,9 +405,9 @@ fn spawn_network_probe(state: Arc<State>) {
             // 重复证据。只看 IPv4 会漏掉「网卡换了但地址相同」「MAC 变化」
             // 这类世代切换。
             let started_snapshot = Some((
-                started_context.as_ref().unwrap().interface_name.clone(),
-                started_context.as_ref().unwrap().ipv4.clone(),
-                started_context.as_ref().unwrap().mac.clone(),
+                started_context.interface_name.clone(),
+                started_context.ipv4.clone(),
+                started_context.mac.clone(),
             ));
             if started_snapshot != last_snapshot {
                 generation = generation.wrapping_add(1);
@@ -438,51 +432,40 @@ fn spawn_network_probe(state: Arc<State>) {
                 None => false,
             };
 
-            let current = {
-                let controller = state.lock().await;
-                (
+            // B6 补全 + 写回原子化：在同一次持锁内重核配置指纹、快照与代次，
+            // 通过后立即 observe + 写回——避免「复核通过」与「写回」之间被
+            // 其他任务的配置修改插入（TOCTOU）。
+            let accepted = {
+                let mut controller = state.lock().await;
+                let config_now = (
                     controller.settings.campus_network_detection,
                     controller.settings.interface_name.clone(),
                     parse_cidrs(&controller.settings.campus_cidrs),
                     controller.settings.server.clone(),
-                    crate::network::resolve(&controller.settings.interface_name)
-                        .ok()
-                        .flatten()
-                        .map(|ctx| {
-                            (
-                                ctx.interface_name.clone(),
-                                ctx.ipv4.clone(),
-                                ctx.mac.clone(),
-                            )
-                        }),
-                )
+                );
+                let snapshot_now = crate::network::resolve(&controller.settings.interface_name)
+                    .ok()
+                    .flatten()
+                    .map(|ctx| (ctx.interface_name, ctx.ipv4, ctx.mac));
+                let accepted = config_now.0
+                    && snapshot_now.is_some()
+                    && snapshot_now == started_snapshot
+                    && generation == started_generation
+                    && config_now == config_key;
+                if accepted {
+                    let observation =
+                        NetworkObservation::new(in_campus_subnet(&cidrs, ipv4), reachable);
+                    let next = detector.observe(observation, generation);
+                    controller.apply_network_probe(next, detector.latest_observation());
+                }
+                accepted
             };
-            // B6 补全：写回前重核配置指纹——开关、网卡、CIDR、服务器任一变化，
-            // 或快照/代次变化，都丢弃本轮结果，旧配置的证据不得写回。
-            let config_now = (
-                current.0,
-                current.1.clone(),
-                current.2.clone(),
-                current.3.clone(),
-            );
-            if !current.0
-                || current.4.is_none()
-                || current.4 != started_snapshot
-                || generation != started_generation
-                || config_now != config_key
-            {
+            if !accepted {
                 // 探测期间网络或配置变了（或快照不完整）：丢弃这次结果，
-                // 下一轮按新快照重来。
+                // 下一轮按新快照重来（本轮不推进 detector 的观测）。
                 tokio::time::sleep(PROBE_INTERVAL).await;
                 continue;
             }
-
-            let observation = NetworkObservation::new(in_campus_subnet(&cidrs, ipv4), reachable);
-            let next = detector.observe(observation, generation);
-            state
-                .lock()
-                .await
-                .apply_network_probe(next, detector.latest_observation());
             tokio::time::sleep(PROBE_INTERVAL).await;
         }
     });

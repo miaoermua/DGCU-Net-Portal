@@ -14,7 +14,7 @@ use std::{net::Ipv4Addr, time::Duration};
 
 /// Network-environment check interval while on campus or while unsure.
 pub const PROBE_INTERVAL: Duration = Duration::from_secs(5);
-/// Backed-off check interval once we are confident we are off campus.
+/// Session collection interval after we are confident we are off campus.
 pub const LOW_FREQUENCY_INTERVAL: Duration = Duration::from_secs(60);
 /// Per-connection timeout for the Portal reachability probe. Two seconds
 /// tolerates the 200-500ms jitter seen right after Wi-Fi association or DHCP
