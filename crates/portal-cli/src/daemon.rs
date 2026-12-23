@@ -348,7 +348,6 @@ fn spawn_network_probe(state: Arc<State>) {
                 generation = 0;
                 last_snapshot = None;
                 config_key = (false, String::new(), Vec::new(), String::new());
-                last_snapshot = None;
                 state
                     .lock()
                     .await
@@ -392,6 +391,22 @@ fn spawn_network_probe(state: Arc<State>) {
             let ipv4 = started_context
                 .as_ref()
                 .and_then(|ctx| ctx.ipv4.parse::<std::net::Ipv4Addr>().ok());
+            // B3：MAC 缺失在快照比较之前处理——避免每周期重复推进 generation
+            // 和撤销状态（MAC 持续缺失时状态始终是 Unknown，无需反复重置）。
+            let mac_missing = started_context
+                .as_ref()
+                .is_some_and(|ctx| ctx.mac.trim().is_empty());
+            if mac_missing {
+                detector = CampusNetworkDetector::new();
+                generation = generation.wrapping_add(1);
+                last_snapshot = None;
+                state
+                    .lock()
+                    .await
+                    .apply_network_probe(crate::network::campus::NetworkState::Unknown, None);
+                tokio::time::sleep(PROBE_INTERVAL).await;
+                continue;
+            }
             // 完整快照（接口名 + IPv4 + MAC）变化时推进代次，作废旧探测的
             // 重复证据。只看 IPv4 会漏掉「网卡换了但地址相同」「MAC 变化」
             // 这类世代切换。
