@@ -3,6 +3,7 @@
 //! This module reads only the interface selected by the user (or the best
 //! active non-loopback interface when no selection has been saved). It does
 //! not collect traffic counters, routes, or data from other interfaces.
+pub mod campus;
 use network_interface::{Addr, NetworkInterface, NetworkInterfaceConfig};
 use serde::Serialize;
 use std::net::Ipv4Addr;
@@ -169,6 +170,8 @@ where
                 continue;
             };
             // 只有当候选走到这一步、需要判定「有没有可用 MAC」时才解析它。
+            // 没有可用 MAC 的候选淘汰到下一个；但枚举/IPv4 失败不算环境未知，
+            // 由调用方（探测任务）把「resolve 失败」归为 Unknown。
             let Some(mac) = usable_mac(interface) else {
                 continue;
             };
@@ -186,9 +189,9 @@ where
     let Some(ipv4) = interface.ipv4.clone() else {
         return Err(format!("网卡 {} 没有 IPv4 地址", interface.name));
     };
-    let Some(mac) = usable_mac(interface) else {
-        return Err(format!("网卡 {} 没有可用 MAC 地址", interface.name));
-    };
+    // MAC 只是身份标识，不参与校园网判定：拿不到 MAC 不能把整张网卡丢掉，
+    // 否则驱动暂时解析失败会被误判成「没有可用网络」。调用方需要的是 IPv4。
+    let mac = usable_mac(interface).unwrap_or_default();
     Ok(Some(NetworkContext {
         interface_name: interface.name.clone(),
         ipv4,
@@ -336,12 +339,14 @@ mod tests {
                 .as_str(),
             "网卡 utun0 没有 IPv4 地址"
         );
-        assert_eq!(
-            select(&interfaces, "en9", &mut resolve_mac)
-                .unwrap_err()
-                .as_str(),
-            "网卡 en9 没有可用 MAC 地址"
-        );
+        // B3：指定网卡的 MAC 解析失败不再是错误——身份标识缺失不能当作
+        // 「没有可用网络」。IPv4 在，就按 IPv4 解析，MAC 为空。
+        let resolved = select(&interfaces, "en9", &mut resolve_mac)
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved.interface_name, "en9");
+        assert_eq!(resolved.ipv4, "192.0.2.19");
+        assert_eq!(resolved.mac, "");
     }
 
     #[test]

@@ -1,6 +1,32 @@
 use super::reconnect::ReconnectCheckpoint;
 use super::*;
+use crate::network::campus::NetworkState;
 use crate::tests::{Mock, row, session_json, session_json_counters};
+use std::time::Instant;
+
+/// 让构造出来的缺失证据刚好满足 12 秒时间门槛。
+fn confirmed_missing_since() -> Option<Instant> {
+    Some(Instant::now() - MISSING_CONFIRM_DURATION)
+}
+
+#[test]
+fn collect_interval_only_backs_off_when_confirmed_off_campus() {
+    use crate::network::campus::{LOW_FREQUENCY_INTERVAL, NetworkState};
+
+    let mut c = Controller::default();
+    // 默认开关已打开，但初始 Unknown 状态保持 5 秒，避免启动期间停摆。
+    assert_eq!(c.collect_interval(), std::time::Duration::from_secs(5));
+    // 开关关闭：即使状态是 OutOfNetwork 也维持旧周期。
+    c.network_state = NetworkState::OutOfNetwork;
+    c.settings.campus_network_detection = false;
+    assert_eq!(c.collect_interval(), std::time::Duration::from_secs(5));
+    // 开关打开且确认离校：降到 60 秒。
+    c.settings.campus_network_detection = true;
+    assert_eq!(c.collect_interval(), LOW_FREQUENCY_INTERVAL);
+    // Unknown 保持原周期，避免网络切换瞬间停掉采集。
+    c.network_state = NetworkState::Unknown;
+    assert_eq!(c.collect_interval(), std::time::Duration::from_secs(5));
+}
 
 #[test]
 fn binds_unique_session_after_accounting_delay() {
@@ -264,6 +290,8 @@ async fn memory_redial_fires_after_three_missing_checks() {
         api: Some(api),
         credential: Some(Credential::new("test-user".into(), "test-password".into())),
         selected: Some("gone".into()),
+        network_state: NetworkState::Campus,
+        network_observation: Some(NetworkState::Campus),
         paused: false,
         ..Default::default()
     };
@@ -273,6 +301,8 @@ async fn memory_redial_fires_after_three_missing_checks() {
     assert_eq!(c.missing, 2);
     assert_eq!(c.attempts, 0, "未到三次缺失不应重拨");
     assert!(c.credential.is_some());
+    // 模拟三次采集跨越 12 秒：真实场景下首次缺失到现在已过门槛。
+    c.missing_since = confirmed_missing_since();
     c.redial_tick(|_| {}).await;
     assert_eq!(c.attempts, 1);
     assert!(
@@ -288,6 +318,280 @@ async fn memory_redial_fires_after_three_missing_checks() {
     c.redial_tick(|_| {}).await;
     assert_eq!(c.attempts, 1, "退避窗口内不应重复拨号");
 }
+/// 开关打开时，确认非校园网/未知网络禁止自动重拨；开关关闭时不受限制。
+#[tokio::test]
+async fn auto_redial_respects_network_environment() {
+    use crate::network::campus::NetworkState;
+
+    for state in [NetworkState::OutOfNetwork, NetworkState::Unknown] {
+        let mock = crate::tests::Mock::new("direct");
+        let settings = Settings {
+            server: mock.base.clone(),
+            credential_store: CredentialStore::Memory,
+            reconnect_mode: ReconnectMode::NewSession,
+            campus_network_detection: true,
+            ..Default::default()
+        };
+        let api = PortalClient::new(&settings.server).unwrap();
+        api.login("test-user", "test-password").await.unwrap();
+        let mut c = Controller {
+            settings,
+            api: Some(api),
+            credential: Some(Credential::new("test-user".into(), "test-password".into())),
+            selected: Some("gone".into()),
+            missing: 3,
+            missing_since: confirmed_missing_since(),
+            network_state: state,
+            paused: false,
+            bound_network: Some(context("127.0.0.1")),
+            ..Default::default()
+        };
+        c.resolve_network = Arc::new(|_| Ok(Some(context("127.0.0.1"))));
+        c.redial_tick(|_| {}).await;
+        assert_eq!(c.attempts, 0, "{state:?} 不该自动重拨");
+        assert!(c.credential.is_some(), "{state:?} 不该消费凭据");
+    }
+}
+
+/// B1 边界：稳定 Campus 但最新观测已失效（Unknown/OutOfNetwork/未探测）时
+/// 不得自动重拨——过期 Campus 不能授权重拨；恢复支持后重新允许。
+#[tokio::test]
+async fn stale_campus_evidence_blocks_auto_redial() {
+    use crate::network::campus::NetworkState;
+
+    // (稳定状态, 最新观测) 组合：只有「Campus + Campus」允许自动重拨。
+    let cases: [(NetworkState, Option<NetworkState>); 6] = [
+        (NetworkState::Campus, Some(NetworkState::Campus)),
+        (NetworkState::Campus, Some(NetworkState::Unknown)),
+        (NetworkState::Campus, Some(NetworkState::OutOfNetwork)),
+        (NetworkState::Campus, None),
+        (NetworkState::Unknown, Some(NetworkState::Campus)),
+        (NetworkState::OutOfNetwork, Some(NetworkState::Campus)),
+    ];
+    for (state, observation) in cases.into_iter() {
+        let allowed = state.allows_auto_redial() && state.supports(observation);
+        let expected = state == NetworkState::Campus && observation == Some(NetworkState::Campus);
+        assert_eq!(allowed, expected, "{state:?} + {observation:?}");
+    }
+}
+
+/// B1 端到端：稳定 Campus、最新观测变 Unknown 后，三次缺失满 12 秒也不重拨；
+/// 观测恢复 Campus 后同一条件恢复重拨。手动 connect 不受此限制（见 manual 用例）。
+#[tokio::test]
+async fn redial_waits_for_fresh_campus_evidence() {
+    let mock = crate::tests::Mock::new("direct");
+    let settings = Settings {
+        server: mock.base.clone(),
+        credential_store: CredentialStore::Memory,
+        reconnect_mode: ReconnectMode::NewSession,
+        campus_network_detection: true,
+        ..Default::default()
+    };
+    let api = PortalClient::new(&settings.server).unwrap();
+    api.login("test-user", "test-password").await.unwrap();
+    let mut c = Controller {
+        settings,
+        api: Some(api),
+        credential: Some(Credential::new("test-user".into(), "test-password".into())),
+        selected: Some("gone".into()),
+        missing: 3,
+        missing_since: confirmed_missing_since(),
+        network_state: NetworkState::Campus,
+        network_observation: Some(NetworkState::Unknown),
+        paused: false,
+        bound_network: Some(context("127.0.0.1")),
+        ..Default::default()
+    };
+    c.resolve_network = Arc::new(|_| Ok(Some(context("127.0.0.1"))));
+    c.redial_tick(|_| {}).await;
+    assert_eq!(c.attempts, 0, "最新观测失效时稳定 Campus 不得授权重拨");
+    assert!(c.credential.is_some(), "不该消费凭据");
+
+    // 观测恢复 Campus：同一条件重新允许重拨。
+    c.network_observation = Some(NetworkState::Campus);
+    c.redial_tick(|_| {}).await;
+    assert_eq!(c.attempts, 1, "观测恢复后应重新走重拨");
+}
+
+/// 开关关闭时回退旧行为：即使最新观测失效，Campus 稳定状态照旧允许重拨。
+#[tokio::test]
+async fn disabled_detection_falls_back_to_legacy_redial() {
+    let mock = crate::tests::Mock::new("direct");
+    let settings = Settings {
+        server: mock.base.clone(),
+        credential_store: CredentialStore::Memory,
+        reconnect_mode: ReconnectMode::NewSession,
+        campus_network_detection: false,
+        ..Default::default()
+    };
+    let api = PortalClient::new(&settings.server).unwrap();
+    api.login("test-user", "test-password").await.unwrap();
+    let mut c = Controller {
+        settings,
+        api: Some(api),
+        credential: Some(Credential::new("test-user".into(), "test-password".into())),
+        selected: Some("gone".into()),
+        missing: 3,
+        missing_since: confirmed_missing_since(),
+        network_state: NetworkState::Campus,
+        network_observation: Some(NetworkState::Unknown),
+        paused: false,
+        bound_network: Some(context("127.0.0.1")),
+        ..Default::default()
+    };
+    c.resolve_network = Arc::new(|_| Ok(Some(context("127.0.0.1"))));
+    c.redial_tick(|_| {}).await;
+    assert_eq!(c.attempts, 1, "开关关闭时保持原有自动重拨行为");
+}
+
+/// B1 与掉线判定解耦：最新观测变 Unknown 不得清除或推进已有缺失证据。
+#[tokio::test]
+async fn observation_change_does_not_touch_missing_evidence() {
+    let mock = crate::tests::Mock::new("direct");
+    let settings = Settings {
+        server: mock.base.clone(),
+        credential_store: CredentialStore::Memory,
+        reconnect_mode: ReconnectMode::NewSession,
+        campus_network_detection: true,
+        ..Default::default()
+    };
+    let api = PortalClient::new(&settings.server).unwrap();
+    api.login("test-user", "test-password").await.unwrap();
+    let mut c = Controller {
+        settings,
+        api: Some(api),
+        credential: Some(Credential::new("test-user".into(), "test-password".into())),
+        selected: Some("gone".into()),
+        missing: 3,
+        missing_since: confirmed_missing_since(),
+        network_state: NetworkState::Campus,
+        network_observation: Some(NetworkState::Campus),
+        paused: false,
+        bound_network: Some(context("127.0.0.1")),
+        ..Default::default()
+    };
+    c.resolve_network = Arc::new(|_| Ok(Some(context("127.0.0.1"))));
+    // 观测失效：missing / missing_since 必须原样保留（掉线证据是另一维度）。
+    c.network_observation = Some(NetworkState::Unknown);
+    assert_eq!(c.missing, 3, "观测变化不得清除缺失计数");
+    assert!(c.missing_since.is_some(), "观测变化不得清除缺失时间戳");
+    c.redial_tick(|_| {}).await;
+    // redial_tick 先走一轮采集：成功但会话仍缺失，missing 合法推进到 4；
+    // 重拨被观测失效挡住（attempts 0），missing_since 仍是首次缺失时间戳。
+    assert_eq!(c.missing, 4, "采集成功但会话缺失应推进计数");
+    assert_eq!(c.attempts, 0, "重拨必须被挡住");
+    assert!(c.missing_since.is_some(), "缺失时间戳不得被观测变化清除");
+}
+
+/// B1 边界（daemon 侧）：网卡解析失败/无可用候选时，探测任务必须把控制器
+/// 旧观测写成 Unknown + None，而不是保留过期 Campus 授权。
+/// 这里直接验证 apply_network_probe 的失效语义（daemon 的失效路径调用它）。
+#[tokio::test]
+async fn probe_failure_clears_stale_campus_authorization() {
+    let mock = crate::tests::Mock::new("direct");
+    let settings = Settings {
+        server: mock.base.clone(),
+        credential_store: CredentialStore::Memory,
+        reconnect_mode: ReconnectMode::NewSession,
+        campus_network_detection: true,
+        ..Default::default()
+    };
+    let api = PortalClient::new(&settings.server).unwrap();
+    api.login("test-user", "test-password").await.unwrap();
+    let mut c = Controller {
+        settings,
+        api: Some(api),
+        credential: Some(Credential::new("test-user".into(), "test-password".into())),
+        selected: Some("gone".into()),
+        missing: 3,
+        missing_since: confirmed_missing_since(),
+        network_state: NetworkState::Campus,
+        network_observation: Some(NetworkState::Campus),
+        paused: false,
+        bound_network: Some(context("127.0.0.1")),
+        ..Default::default()
+    };
+    // 模拟探测任务在 resolve 失败/MAC 缺失时调用的失效路径。
+    c.apply_network_probe(NetworkState::Unknown, None);
+    assert_eq!(c.network_state, NetworkState::Unknown);
+    assert_eq!(c.network_observation, None);
+    // 失效后即使缺失证据满门槛，也不得自动重拨。
+    c.redial_tick(|_| {}).await;
+    assert_eq!(c.attempts, 0, "观测失效后不得自动重拨");
+    assert!(c.credential.is_some(), "不得消费凭据");
+}
+
+/// P0：稳定 Campus → 网络快照变化（generation 推进）→ 新探测尚未完成时，
+/// 旧 Campus 授权必须已失效，自动重拨不得发生。模拟 daemon 在世代变化时
+/// 调用 apply_network_probe(Unknown, None) 的撤销路径。
+#[tokio::test]
+async fn generation_change_revokes_stale_campus_authorization() {
+    let mock = crate::tests::Mock::new("direct");
+    let settings = Settings {
+        server: mock.base.clone(),
+        credential_store: CredentialStore::Memory,
+        reconnect_mode: ReconnectMode::NewSession,
+        campus_network_detection: true,
+        ..Default::default()
+    };
+    let api = PortalClient::new(&settings.server).unwrap();
+    api.login("test-user", "test-password").await.unwrap();
+    let mut c = Controller {
+        settings,
+        api: Some(api),
+        credential: Some(Credential::new("test-user".into(), "test-password".into())),
+        selected: Some("gone".into()),
+        missing: 3,
+        missing_since: confirmed_missing_since(),
+        network_state: NetworkState::Campus,
+        network_observation: Some(NetworkState::Campus),
+        paused: false,
+        bound_network: Some(context("127.0.0.1")),
+        ..Default::default()
+    };
+    // 模拟 daemon 检测到 IPv4/快照变化时的撤销：旧世代授权立即失效。
+    c.apply_network_probe(NetworkState::Unknown, None);
+    // 新探测尚未完成，此时重拨不得发生。
+    c.redial_tick(|_| {}).await;
+    assert_eq!(c.attempts, 0, "世代变化后旧 Campus 授权不得重拨");
+    assert!(c.credential.is_some(), "不得消费凭据");
+    // 掉线证据不受影响：redial_tick 先走一轮采集（成功但会话仍缺失，missing
+    // 合法推进到 4），missing_since 仍是首次缺失时间戳，未被清除。
+    assert_eq!(c.missing, 4, "采集成功但会话缺失应推进计数");
+    assert!(c.missing_since.is_some(), "缺失时间戳不受影响");
+}
+
+/// 三次有效缺失但时间不足 12 秒时不得重拨：防止快速采集下的过早判定。
+#[tokio::test]
+async fn redial_waits_for_missing_duration_threshold() {
+    let mock = crate::tests::Mock::new("direct");
+    let settings = Settings {
+        server: mock.base.clone(),
+        credential_store: CredentialStore::Memory,
+        reconnect_mode: ReconnectMode::NewSession,
+        ..Default::default()
+    };
+    let api = PortalClient::new(&settings.server).unwrap();
+    api.login("test-user", "test-password").await.unwrap();
+    let mut c = Controller {
+        settings,
+        api: Some(api),
+        credential: Some(Credential::new("test-user".into(), "test-password".into())),
+        selected: Some("gone".into()),
+        missing: 3,
+        missing_since: Some(Instant::now()),
+        network_state: NetworkState::Campus,
+        network_observation: Some(NetworkState::Campus),
+        paused: false,
+        bound_network: Some(context("127.0.0.1")),
+        ..Default::default()
+    };
+    c.resolve_network = Arc::new(|_| Ok(Some(context("127.0.0.1"))));
+    c.redial_tick(|_| {}).await;
+    assert_eq!(c.attempts, 0, "缺失时间不足 12 秒不该重拨");
+    assert!(c.credential.is_some(), "凭据不能被过早消费");
+}
+
 /// 认证被拒后暂停自动重拨：不再自动尝试，但凭据留着手动重试。
 #[tokio::test]
 async fn rejected_redial_pauses_and_keeps_credential() {
@@ -305,6 +609,9 @@ async fn rejected_redial_pauses_and_keeps_credential() {
         api: Some(api),
         credential: Some(Credential::new("test-user".into(), "test-password".into())),
         selected: Some("gone".into()),
+        missing_since: confirmed_missing_since(),
+        network_state: NetworkState::Campus,
+        network_observation: Some(NetworkState::Campus),
         paused: false,
         ..Default::default()
     };
@@ -780,6 +1087,9 @@ async fn unbound_controller_never_redials() {
         credential: Some(Credential::new("test-user".into(), "test-password".into())),
         selected: None,
         missing: 3,
+        missing_since: confirmed_missing_since(),
+        network_state: NetworkState::Campus,
+        network_observation: Some(NetworkState::Campus),
         paused: false,
         bound_network: Some(context("127.0.0.1")),
         ..Default::default()
@@ -1734,6 +2044,9 @@ async fn redial_tick_rolls_back_a_failed_redial_after_local_clear() {
         account: Some(account("旧套餐")),
         selected: Some("mine".into()),
         missing: 2,
+        missing_since: confirmed_missing_since(),
+        network_state: NetworkState::Campus,
+        network_observation: Some(NetworkState::Campus),
         paused: false,
         bound_network: Some(context("192.0.2.1")),
         current_network: Some(context("192.0.2.1")),
@@ -1795,6 +2108,9 @@ async fn redial_tick_treats_interface_failure_as_retryable() {
         account: Some(account("旧套餐")),
         selected: Some("mine".into()),
         missing: 2,
+        missing_since: confirmed_missing_since(),
+        network_state: NetworkState::Campus,
+        network_observation: Some(NetworkState::Campus),
         paused: false,
         bound_network: Some(context("192.0.2.1")),
         current_network: Some(context("192.0.2.1")),
@@ -1854,6 +2170,9 @@ async fn successful_redial_resets_attempts_for_the_next_drop() {
         credential: Some(Credential::new("test-user".into(), "test-password".into())),
         selected: Some("gone".into()),
         missing: 3,
+        missing_since: confirmed_missing_since(),
+        network_state: NetworkState::Campus,
+        network_observation: Some(NetworkState::Campus),
         paused: false,
         bound_network: Some(context("127.0.0.1")),
         current_network: Some(context("127.0.0.1")),
@@ -1865,6 +2184,8 @@ async fn successful_redial_resets_attempts_for_the_next_drop() {
     for round in 1..=3 {
         c.selected = Some("gone".into());
         c.missing = 3;
+        c.missing_since = confirmed_missing_since();
+        c.network_state = NetworkState::Campus;
         c.last_attempt = None;
         c.redial_tick(|_| {}).await;
         assert_eq!(
@@ -1881,6 +2202,8 @@ async fn successful_redial_resets_attempts_for_the_next_drop() {
     c.settings.server = "http://127.0.0.1:9/lfradius/".into();
     c.selected = Some("gone".into());
     c.missing = 3;
+    c.missing_since = confirmed_missing_since();
+    c.network_state = NetworkState::Campus;
     c.last_attempt = None;
     c.redial_tick(|_| {}).await;
     assert_eq!(c.attempts, 0, "瞬时失败同样归零");
